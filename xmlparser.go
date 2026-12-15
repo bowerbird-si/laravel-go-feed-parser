@@ -104,8 +104,7 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 		xmlBase         string
 		xmlBaseExplicit bool
 		xmlLang         string
-		dataBuf         strings.Builder
-		hasData         bool
+		dataBuf         *strings.Builder
 	}
 
 	stack := []frame{{elem: root}}
@@ -175,11 +174,21 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			ns := normalizeNamespace(t.Name.Space)
 			local := t.Name.Local
 
-			// Skip xmlns declarations (Go's encoding/xml emits them as Attr with Space=="xmlns" or Local=="xmlns").
-			// Reject duplicate expanded attribute names to prevent amplification and match XML 1.0 well-formedness.
+			// Skip xmlns declarations (Go's encoding/xml emits them as Attr with Space=="xmlns" or Local=="xmlns"),
+			// while rejecting duplicate xmlns declarations and duplicate expanded attribute names.
 			attribs := make(map[string]map[string]string)
+			seenXmlns := make(map[string]struct{})
 			for _, a := range t.Attr {
 				if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
+					xmlnsKey := a.Name.Space + ":" + a.Name.Local
+					if _, dup := seenXmlns[xmlnsKey]; dup {
+						return nil, &Error{
+							Kind:    ErrInvalidXML,
+							Op:      "parse",
+							Message: fmt.Sprintf("duplicate namespace declaration %q on element <%s>", a.Name.Local, local),
+						}
+					}
+					seenXmlns[xmlnsKey] = struct{}{}
 					continue
 				}
 				ans := normalizeAttrNamespace(a.Name.Space)
@@ -321,7 +330,7 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 				decodedBytes += len(escaped)
 			} else {
 				top := &stack[len(stack)-1]
-				if !top.hasData && top.elem.Data == "" && isXMLOnlyWhitespace(text) {
+				if top.dataBuf == nil && top.elem.Data == "" && isXMLOnlyWhitespace(text) {
 					continue
 				}
 				if decodedBytes+len(text) > maxDecodedBytes {
@@ -331,8 +340,10 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 						Message: fmt.Sprintf("decoded XML content exceeds budget of %d bytes", maxDecodedBytes),
 					}
 				}
+				if top.dataBuf == nil {
+					top.dataBuf = &strings.Builder{}
+				}
 				top.dataBuf.WriteString(text)
-				top.hasData = true
 				decodedBytes += len(text)
 			}
 
@@ -345,7 +356,7 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 				xhtmlDepth--
 				if top.ns == NamespaceXHTML && !isHTMLVoidTag(top.local) {
 					closeTagLen := len(top.local) + 3
-					if xhtmlBuf.Len()+closeTagLen > limits.MaxHTMLInputBytes {
+					if xhtmlBuf.Len()+closeTagLen > limits.MaxHTMLInputBytes || decodedBytes+closeTagLen > maxDecodedBytes {
 						return nil, &Error{
 							Kind:    ErrLimitExceeded,
 							Op:      "parse",
@@ -355,9 +366,10 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 					xhtmlBuf.WriteString("</")
 					xhtmlBuf.WriteString(top.local)
 					xhtmlBuf.WriteByte('>')
+					decodedBytes += closeTagLen
 				}
 				if xhtmlDepth == -1 {
-					if top.hasData {
+					if top.dataBuf != nil {
 						top.dataBuf.WriteString(xhtmlBuf.String())
 						top.elem.Data = top.dataBuf.String()
 					} else {
@@ -365,7 +377,7 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 					}
 					xhtmlBuf.Reset()
 				}
-			} else if top.hasData {
+			} else if top.dataBuf != nil {
 				if top.elem.Data == "" {
 					top.elem.Data = top.dataBuf.String()
 				} else {
@@ -390,7 +402,7 @@ func preScanXMLStartTagBounds(data []byte, maxTagBytes int) error {
 		if data[i] != '<' {
 			continue
 		}
-		// Skip CDATA sections, comments, processing instructions, and declarations.
+		// Skip CDATA sections, comments, processing instructions, declarations, and end tags.
 		if bytes.HasPrefix(data[i:], []byte("<![CDATA[")) {
 			end := bytes.Index(data[i+9:], []byte("]]>"))
 			if end < 0 {
@@ -407,7 +419,20 @@ func preScanXMLStartTagBounds(data []byte, maxTagBytes int) error {
 			i += 4 + end + 2
 			continue
 		}
-		if i+1 < n && (data[i+1] == '?' || data[i+1] == '!' || data[i+1] == '/') {
+		if i+1 < n && data[i+1] == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return nil
+			}
+			i += 2 + end + 1
+			continue
+		}
+		if i+1 < n && (data[i+1] == '!' || data[i+1] == '/') {
+			end := bytes.IndexByte(data[i+2:], '>')
+			if end < 0 {
+				return nil
+			}
+			i += 2 + end
 			continue
 		}
 		// Scan to matching '>' outside attribute quotes.

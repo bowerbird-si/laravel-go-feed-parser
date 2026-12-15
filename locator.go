@@ -32,12 +32,13 @@ type Locator struct {
 	CheckedFeeds    int
 	Limits          Limits
 
-	doc       *html.Node
-	baseSeen  bool
-	local     []string
-	elsewhere []string
-	client    HTTPClient
-	resp      *HTTPResponse
+	doc           *html.Node
+	baseSeen      bool
+	bodyCollected bool
+	local         []string
+	elsewhere     []string
+	client        HTTPClient
+	resp          *HTTPResponse
 }
 
 // NewLocator creates a [*Locator] for an HTML response. A negative
@@ -438,9 +439,10 @@ func (l *Locator) probeAutodiscovery(ctx context.Context) []*HTTPResponse {
 }
 
 func (l *Locator) collectBodyLinks() {
-	if l.doc == nil {
+	if l.doc == nil || l.bodyCollected {
 		return
 	}
+	l.bodyCollected = true
 	current := ParseURL(l.HTTPBase)
 	localSeen := make(map[string]struct{})
 	remoteSeen := make(map[string]struct{})

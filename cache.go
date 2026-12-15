@@ -52,7 +52,7 @@ type cachedFeedEntry struct {
 	ExpiresAt    int64       `json:"expires_at"`
 }
 
-const cacheEnvelopeVersion = 1
+const cacheEnvelopeVersion = 2
 
 // MemoryCache is a concurrency-safe, bounded, in-memory [Cache] implementation.
 type MemoryCache struct {

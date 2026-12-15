@@ -112,7 +112,7 @@ See the [guide](docs/index.md), [configuration reference](docs/configuration.md)
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-45 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+49 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -136,6 +136,8 @@ Based on [simplepie/simplepie](https://github.com/simplepie/simplepie) 1.9.0 (`B
 ## Status and licence
 
 Maintenance status: active.
+
+Original Go code in this repository is licensed under the [MIT licence](LICENSE); translated code ported from [`simplepie/simplepie`](https://github.com/simplepie/simplepie) 1.9.0 remains subject to the BSD-3-Clause terms in [LICENSES/BSD-3-Clause.txt](LICENSES/BSD-3-Clause.txt) and [NOTICE](NOTICE).
 
 <!-- kit:licence -->
 Licence: `MIT AND BSD-3-Clause`. The [MIT licence](LICENSE) covers the code. See [NOTICE](NOTICE) and [LICENSES/](LICENSES/) for bundled data.

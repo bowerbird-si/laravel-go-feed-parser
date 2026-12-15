@@ -577,11 +577,18 @@ func (p *Parser) fetchWithDepth(ctx context.Context, targetURL string, autodisco
 			} else {
 				var entry cachedFeedEntry
 				if jsonErr := json.Unmarshal(raw, &entry); jsonErr == nil && entry.Version == cacheEnvelopeVersion {
+					// Always sanitize loaded cache envelopes (strip credentials & filter headers).
+					entry.URL = RemoveURLCredentials(entry.URL)
+					entry.FeedURL = RemoveURLCredentials(entry.FeedURL)
+					entry.FinalURL = RemoveURLCredentials(entry.FinalURL)
+					entry.PermanentURL = RemoveURLCredentials(entry.PermanentURL)
+					entry.Headers = filterCacheHeaders(entry.Headers)
+
 					// URL collision check (matching SimplePie::fetch_data).
 					if entry.URL == targetURL {
-						// Cached autodiscovery pointer: enforce ExpiresAt freshness before following.
+						// Cached autodiscovery pointer: require positive autodiscovery TTL and future ExpiresAt.
 						if entry.FeedURL != "" && entry.FeedURL != entry.URL {
-							if entry.ExpiresAt > 0 && p.clock().Unix() < entry.ExpiresAt {
+							if p.autodiscoveryCacheDuration > 0 && entry.ExpiresAt > 0 && p.clock().Unix() < entry.ExpiresAt {
 								if _, err := ValidateFetchURL(entry.FeedURL, p.fetchOpts.AllowPrivateNetworks); err == nil {
 									return p.fetchWithDepth(ctx, entry.FeedURL, autodiscoverRedirects+1)
 								}
@@ -770,7 +777,17 @@ func (p *Parser) saveCacheEntry(ctx context.Context, key string, entry *cachedFe
 	if p.cache == nil || key == "" || entry == nil || ttl <= 0 {
 		return
 	}
-	if raw, err := json.Marshal(entry); err == nil && int64(len(raw)) <= p.limits.MaxCacheEnvelopeBytes {
+	// Always sanitize URLs and filter response headers at the persistence boundary
+	// (covering initial writes, 304 refreshes, and stale fallback re-saves).
+	clean := *entry
+	clean.Version = cacheEnvelopeVersion
+	clean.URL = RemoveURLCredentials(clean.URL)
+	clean.FeedURL = RemoveURLCredentials(clean.FeedURL)
+	clean.FinalURL = RemoveURLCredentials(clean.FinalURL)
+	clean.PermanentURL = RemoveURLCredentials(clean.PermanentURL)
+	clean.Headers = filterCacheHeaders(clean.Headers)
+
+	if raw, err := json.Marshal(&clean); err == nil && int64(len(raw)) <= p.limits.MaxCacheEnvelopeBytes {
 		// Store for 2x ttl so stale entries remain available for conditional GET / force_cache_fallback.
 		storeTTL := ttl * 2
 		_ = p.cache.Set(ctx, key, raw, storeTTL)

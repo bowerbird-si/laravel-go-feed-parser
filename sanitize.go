@@ -291,10 +291,14 @@ func (s *Sanitizer) Sanitize(data string, constructType ConstructType, base stri
 // html.Parse / html.ParseFragment allocates a full DOM tree, rejecting inputs
 // that exceed limits.MaxHTMLNodes tokens, limits.MaxHTMLDepth nesting, or
 // limits.MaxAttributesPerElement attributes on a single element.
+// Self-closing non-void HTML tags count as open tags (matching HTML5 parsing),
+// optional HTML5 implicit-close tags (such as repeated <li> or <p>) pop their
+// matching sibling cleanly, and unmatched end tags never decrement depth below
+// the open stack.
 func preflightHTMLBudget(raw []byte, limits Limits) bool {
 	z := html.NewTokenizer(bytes.NewReader(raw))
 	tokens := 0
-	depth := 0
+	var openStack []string
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
@@ -305,11 +309,17 @@ func preflightHTMLBudget(raw []byte, limits Limits) bool {
 			return false
 		}
 		switch tt {
-		case html.StartTagToken:
+		case html.StartTagToken, html.SelfClosingTagToken:
 			tn, hasAttr := z.TagName()
-			if !isHTML5VoidElement(strings.ToLower(string(tn))) {
-				depth++
-				if depth > limits.MaxHTMLDepth {
+			tag := strings.ToLower(string(tn))
+			if !isHTML5VoidElement(tag) {
+				// Auto-close common HTML5 optional-end-tag siblings so flat lists
+				// like <ul><li>a<li>b...</ul> don't trip depth bounds.
+				if isOptionalSiblingCloseTag(tag) && len(openStack) > 0 && openStack[len(openStack)-1] == tag {
+					openStack = openStack[:len(openStack)-1]
+				}
+				openStack = append(openStack, tag)
+				if len(openStack) > limits.MaxHTMLDepth {
 					return false
 				}
 			}
@@ -326,27 +336,27 @@ func preflightHTMLBudget(raw []byte, limits Limits) bool {
 					}
 				}
 			}
-		case html.SelfClosingTagToken:
-			_, hasAttr := z.TagName()
-			if hasAttr {
-				attrs := 0
-				for {
-					_, _, more := z.TagAttr()
-					attrs++
-					if attrs > limits.MaxAttributesPerElement {
-						return false
-					}
-					if !more {
-						break
-					}
-				}
-			}
 		case html.EndTagToken:
-			if depth > 0 {
-				depth--
+			tn, _ := z.TagName()
+			tag := strings.ToLower(string(tn))
+			// Only pop when a matching open tag exists on the stack, so stray
+			// unmatched end tags cannot artificially hide deep nesting.
+			for i := len(openStack) - 1; i >= 0; i-- {
+				if openStack[i] == tag {
+					openStack = openStack[:i]
+					break
+				}
 			}
 		}
 	}
+}
+
+func isOptionalSiblingCloseTag(tag string) bool {
+	switch tag {
+	case "li", "p", "dt", "dd", "tr", "td", "th", "option":
+		return true
+	}
+	return false
 }
 
 func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base string, limits Limits) string {
@@ -422,15 +432,8 @@ func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base s
 	for c := renderRoot.FirstChild; c != nil; c = c.NextSibling {
 		renderHTMLNode(&buf, c, hadEmptyP)
 	}
-	if !s.RemoveDiv && renderRoot == container && container.FirstChild != nil &&
-		container.FirstChild.Type == html.ElementNode &&
-		strings.EqualFold(container.FirstChild.Data, "div") &&
-		container.FirstChild.NextSibling == nil {
-		// Handled by rendering container.FirstChild directly via loop above.
-	}
 
-	out := strings.ReplaceAll(strings.TrimSpace(buf.String()), "</source>", "")
-	return strings.TrimSpace(out)
+	return strings.TrimSpace(buf.String())
 }
 
 func (s *Sanitizer) buildAllowedTagSet(stripTags map[string]struct{}) map[string]struct{} {
@@ -691,13 +694,31 @@ func isSafeHTMLAttrName(name string) bool {
 	return true
 }
 
+const maxSrcsetCandidates = 32
+
 func sanitizeSrcset(val, base string, s *Sanitizer) (string, bool) {
-	parts := strings.Split(val, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
+	if len(val) > maxAbsolutizedURLLength*2 {
+		return "", false
+	}
+	var out strings.Builder
+	count := 0
+	rem := val
+	for len(rem) > 0 {
+		var part string
+		if idx := strings.IndexByte(rem, ','); idx >= 0 {
+			part = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			part = rem
+			rem = ""
+		}
 		fields := strings.Fields(strings.TrimSpace(part))
 		if len(fields) == 0 {
 			continue
+		}
+		count++
+		if count > maxSrcsetCandidates {
+			return "", false
 		}
 		rawURL := fields[0]
 		if isUnsafeURLScheme(rawURL) {
@@ -709,12 +730,23 @@ func sanitizeSrcset(val, base string, s *Sanitizer) (string, bool) {
 			}
 			fields[0] = s.HTTPSURL(abs)
 		}
-		out = append(out, strings.Join(fields, " "))
+		entry := strings.Join(fields, " ")
+		extra := len(entry)
+		if out.Len() > 0 {
+			extra += 2
+		}
+		if out.Len()+extra > maxAbsolutizedURLLength {
+			return "", false
+		}
+		if out.Len() > 0 {
+			out.WriteString(", ")
+		}
+		out.WriteString(entry)
 	}
-	if len(out) == 0 {
+	if out.Len() == 0 {
 		return "", false
 	}
-	return strings.Join(out, ", "), true
+	return out.String(), true
 }
 
 func (s *Sanitizer) urlAttrsForTag(tag string) []string {
@@ -795,14 +827,17 @@ func formatEncodedOpenTag(tag string, attrs []html.Attribute, constructType Cons
 	return b.String()
 }
 
-// sanitizeCommentData neutralises comment-terminator sequences (`-->`, `--!>`,
-// `<!--`) so comments retained via StripComments=false cannot break out into
-// HTML markup.
-func sanitizeCommentData(data string) string {
-	data = strings.ReplaceAll(data, "--!>", "")
-	data = strings.ReplaceAll(data, "-->", "")
-	data = strings.ReplaceAll(data, "<!--", "")
-	return data
+// isSafeCommentData reports whether comment data contains no sequences (`--`,
+// `<`, `>`) or leading/trailing `-`/`!` characters that could prematurely close
+// or mutate an HTML comment on reparse.
+func isSafeCommentData(data string) bool {
+	if strings.Contains(data, "--") || strings.ContainsAny(data, "<>") {
+		return false
+	}
+	if strings.HasPrefix(data, ">") || strings.HasPrefix(data, "->") || strings.HasSuffix(data, "-") || strings.HasSuffix(data, "<!-") {
+		return false
+	}
+	return true
 }
 
 // renderHTMLNode serialises a sanitised HTML DOM node matching PHP DOMDocument::saveHTML:
@@ -817,8 +852,13 @@ func renderHTMLNode(buf *bytes.Buffer, n *html.Node, preserveEmptyP bool) {
 	case html.TextNode:
 		writeEscapedHTMLText(buf, n.Data)
 	case html.CommentNode:
+		// Drop any comment whose content could form a comment terminator or HTML
+		// markup on reparse (even when StripComments=false).
+		if !isSafeCommentData(n.Data) {
+			return
+		}
 		buf.WriteString("<!--")
-		buf.WriteString(sanitizeCommentData(n.Data))
+		buf.WriteString(n.Data)
 		buf.WriteString("-->")
 	case html.ElementNode:
 		tag := strings.ToLower(n.Data)

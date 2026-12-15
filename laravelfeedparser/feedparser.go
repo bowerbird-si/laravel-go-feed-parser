@@ -116,11 +116,18 @@ func newService(cfg Config) (*service, error) {
 	effectiveLimits := probe.Limits()
 	effectiveFetch := probe.FetchOptions()
 	effectiveFetch.TLSHandshakeTimeout = cfg.TLSHandshakeTimeout
-	if cfg.MaxRedirects == 0 && cfg.Limits.MaxRedirects == 0 && len(cfg.ParserOptions) == 0 {
+	if cfg.MaxRedirects == 0 {
 		effectiveFetch.MaxRedirects = 0
+		effectiveFetch.DisableRedirects = true
 	}
 
-	finalOpts := slices.Clone(baseOpts)
+	// Build final options with Laravel HTTP client & cache installed BEFORE
+	// cfg.ParserOptions so explicit WithHTTPClient/WithCache options in
+	// ParserOptions retain precedence.
+	configOnlyOpts := baseOpts[:len(baseOpts)-len(cfg.ParserOptions)]
+	finalOpts := make([]feedparser.Option, 0, len(baseOpts)+2)
+	finalOpts = append(finalOpts, configOnlyOpts...)
+
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = newLaravelHTTPClient(effectiveFetch)
@@ -134,6 +141,7 @@ func newService(cfg Config) (*service, error) {
 		}
 		finalOpts = append(finalOpts, feedparser.WithCache(c))
 	}
+	finalOpts = append(finalOpts, cfg.ParserOptions...)
 
 	parser, err := feedparser.New(finalOpts...)
 	if err != nil {

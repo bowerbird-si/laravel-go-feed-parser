@@ -670,7 +670,49 @@ func (it *Item) Enclosures() []Enclosure {
 		}
 	}
 
-	buildMediaContent := func(content, group *Element) Enclosure {
+	const maxCategoriesPerEnclosure = 64
+
+	type groupMeta struct {
+		captions     []Caption
+		categories   []Category
+		copyright    *Copyright
+		credits      []Credit
+		description  string
+		hashes       []string
+		keywords     []string
+		player       string
+		ratings      []Rating
+		restrictions []Restriction
+		thumbnails   []string
+		title        string
+	}
+
+	extractGroupMeta := func(group *Element) *groupMeta {
+		if group == nil {
+			return nil
+		}
+		gm := &groupMeta{
+			captions:     it.extractCaptions(group.Children(NamespaceMediaRSS, "text")),
+			categories:   it.extractMediaCategories(group.Children(NamespaceMediaRSS, "category")),
+			copyright:    it.extractMediaCopyright(group.Children(NamespaceMediaRSS, "copyright")),
+			credits:      it.extractCredits(group.Children(NamespaceMediaRSS, "credit")),
+			hashes:       it.extractHashes(group.Children(NamespaceMediaRSS, "hash")),
+			keywords:     it.extractKeywords(group.Children(NamespaceMediaRSS, "keywords")),
+			player:       it.extractPlayer(group.Children(NamespaceMediaRSS, "player")),
+			ratings:      it.extractMediaRatings(group.Children(NamespaceMediaRSS, "rating")),
+			restrictions: it.extractMediaRestrictions(group.Children(NamespaceMediaRSS, "restriction")),
+			thumbnails:   it.extractThumbnails(group.Children(NamespaceMediaRSS, "thumbnail")),
+		}
+		if ds := group.Children(NamespaceMediaRSS, "description"); len(ds) > 0 {
+			gm.description = it.sanitize(ds[0].Data, ConstructText, "")
+		}
+		if tt := group.Children(NamespaceMediaRSS, "title"); len(tt) > 0 {
+			gm.title = it.sanitize(tt[0].Data, ConstructText, "")
+		}
+		return gm
+	}
+
+	buildMediaContent := func(content *Element, gm *groupMeta) Enclosure {
 		enc := Enclosure{}
 		if v, ok := content.Attr("", "bitrate"); ok {
 			enc.Bitrate = it.sanitize(v, ConstructText, "")
@@ -720,105 +762,115 @@ func (it *Item) Enclosures() []Enclosure {
 			enc.Link = it.sanitize(v, ConstructIRI, it.getOwnBase(content))
 		}
 
-		// Priority: media:content > media:group > item/channel parent.
+		// Priority: media:content > pre-extracted media:group > item/channel parent.
 		if c := it.extractCaptions(content.Children(NamespaceMediaRSS, "text")); len(c) > 0 {
 			enc.Captions = c
-		} else if group != nil && len(it.extractCaptions(group.Children(NamespaceMediaRSS, "text"))) > 0 {
-			enc.Captions = it.extractCaptions(group.Children(NamespaceMediaRSS, "text"))
+		} else if gm != nil && len(gm.captions) > 0 {
+			enc.Captions = gm.captions
 		} else {
 			enc.Captions = captionsParent
 		}
 
 		localCats := it.extractMediaCategories(content.Children(NamespaceMediaRSS, "category"))
-		if group != nil {
-			localCats = append(localCats, it.extractMediaCategories(group.Children(NamespaceMediaRSS, "category"))...)
+		if gm != nil && len(gm.categories) > 0 {
+			localCats = append(localCats, gm.categories...)
 		}
 		if len(localCats) == 0 {
-			// Share immutable parent categories slice without copying per enclosure.
 			enc.Categories = categoriesParent
 		} else {
-			cats := make([]Category, 0, len(localCats)+len(categoriesParent))
-			cats = append(cats, localCats...)
-			cats = append(cats, categoriesParent...)
+			capLen := min(len(localCats)+len(categoriesParent), maxCategoriesPerEnclosure)
+			cats := make([]Category, 0, capLen)
+			for _, c := range localCats {
+				if len(cats) >= maxCategoriesPerEnclosure {
+					break
+				}
+				cats = append(cats, c)
+			}
+			for _, c := range categoriesParent {
+				if len(cats) >= maxCategoriesPerEnclosure {
+					break
+				}
+				cats = append(cats, c)
+			}
 			enc.Categories = uniqueCategories(cats)
 		}
 
 		if cp := it.extractMediaCopyright(content.Children(NamespaceMediaRSS, "copyright")); cp != nil {
 			enc.Copyright = cp
-		} else if group != nil && it.extractMediaCopyright(group.Children(NamespaceMediaRSS, "copyright")) != nil {
-			enc.Copyright = it.extractMediaCopyright(group.Children(NamespaceMediaRSS, "copyright"))
+		} else if gm != nil && gm.copyright != nil {
+			enc.Copyright = gm.copyright
 		} else {
 			enc.Copyright = copyrightParent
 		}
 
 		if cr := it.extractCredits(content.Children(NamespaceMediaRSS, "credit")); len(cr) > 0 {
 			enc.Credits = cr
-		} else if group != nil && len(it.extractCredits(group.Children(NamespaceMediaRSS, "credit"))) > 0 {
-			enc.Credits = it.extractCredits(group.Children(NamespaceMediaRSS, "credit"))
+		} else if gm != nil && len(gm.credits) > 0 {
+			enc.Credits = gm.credits
 		} else {
 			enc.Credits = creditsParent
 		}
 
 		if ds := content.Children(NamespaceMediaRSS, "description"); len(ds) > 0 {
 			enc.Description = it.sanitize(ds[0].Data, ConstructText, "")
-		} else if group != nil && len(group.Children(NamespaceMediaRSS, "description")) > 0 {
-			enc.Description = it.sanitize(group.Children(NamespaceMediaRSS, "description")[0].Data, ConstructText, "")
+		} else if gm != nil && gm.description != "" {
+			enc.Description = gm.description
 		} else {
 			enc.Description = descriptionParent
 		}
 
 		if hs := it.extractHashes(content.Children(NamespaceMediaRSS, "hash")); len(hs) > 0 {
 			enc.Hashes = hs
-		} else if group != nil && len(it.extractHashes(group.Children(NamespaceMediaRSS, "hash"))) > 0 {
-			enc.Hashes = it.extractHashes(group.Children(NamespaceMediaRSS, "hash"))
+		} else if gm != nil && len(gm.hashes) > 0 {
+			enc.Hashes = gm.hashes
 		} else {
 			enc.Hashes = hashesParent
 		}
 
 		if kw := it.extractKeywords(content.Children(NamespaceMediaRSS, "keywords")); len(kw) > 0 {
 			enc.Keywords = kw
-		} else if group != nil && len(it.extractKeywords(group.Children(NamespaceMediaRSS, "keywords"))) > 0 {
-			enc.Keywords = it.extractKeywords(group.Children(NamespaceMediaRSS, "keywords"))
+		} else if gm != nil && len(gm.keywords) > 0 {
+			enc.Keywords = gm.keywords
 		} else {
 			enc.Keywords = keywordsParent
 		}
 
 		if pl := it.extractPlayer(content.Children(NamespaceMediaRSS, "player")); pl != "" {
 			enc.Player = pl
-		} else if group != nil && it.extractPlayer(group.Children(NamespaceMediaRSS, "player")) != "" {
-			enc.Player = it.extractPlayer(group.Children(NamespaceMediaRSS, "player"))
+		} else if gm != nil && gm.player != "" {
+			enc.Player = gm.player
 		} else {
 			enc.Player = playerParent
 		}
 
 		if rt := it.extractMediaRatings(content.Children(NamespaceMediaRSS, "rating")); len(rt) > 0 {
 			enc.Ratings = rt
-		} else if group != nil && len(it.extractMediaRatings(group.Children(NamespaceMediaRSS, "rating"))) > 0 {
-			enc.Ratings = it.extractMediaRatings(group.Children(NamespaceMediaRSS, "rating"))
+		} else if gm != nil && len(gm.ratings) > 0 {
+			enc.Ratings = gm.ratings
 		} else {
 			enc.Ratings = ratingsParent
 		}
 
 		if rs := it.extractMediaRestrictions(content.Children(NamespaceMediaRSS, "restriction")); len(rs) > 0 {
 			enc.Restrictions = rs
-		} else if group != nil && len(it.extractMediaRestrictions(group.Children(NamespaceMediaRSS, "restriction"))) > 0 {
-			enc.Restrictions = it.extractMediaRestrictions(group.Children(NamespaceMediaRSS, "restriction"))
+		} else if gm != nil && len(gm.restrictions) > 0 {
+			enc.Restrictions = gm.restrictions
 		} else {
 			enc.Restrictions = restrictionsParent
 		}
 
 		if th := it.extractThumbnails(content.Children(NamespaceMediaRSS, "thumbnail")); len(th) > 0 {
 			enc.Thumbnails = th
-		} else if group != nil && len(it.extractThumbnails(group.Children(NamespaceMediaRSS, "thumbnail"))) > 0 {
-			enc.Thumbnails = it.extractThumbnails(group.Children(NamespaceMediaRSS, "thumbnail"))
+		} else if gm != nil && len(gm.thumbnails) > 0 {
+			enc.Thumbnails = gm.thumbnails
 		} else {
 			enc.Thumbnails = thumbnailsParent
 		}
 
 		if tt := content.Children(NamespaceMediaRSS, "title"); len(tt) > 0 {
 			enc.Title = it.sanitize(tt[0].Data, ConstructText, "")
-		} else if group != nil && len(group.Children(NamespaceMediaRSS, "title")) > 0 {
-			enc.Title = it.sanitize(group.Children(NamespaceMediaRSS, "title")[0].Data, ConstructText, "")
+		} else if gm != nil && gm.title != "" {
+			enc.Title = gm.title
 		} else {
 			enc.Title = titleParent
 		}
@@ -832,17 +884,18 @@ func (it *Item) Enclosures() []Enclosure {
 	}
 	var list []Enclosure
 
-	// 1. media:group -> media:content
+	// 1. media:group -> media:content (extract group metadata once per group)
 	for _, group := range it.ItemTags(NamespaceMediaRSS, "group") {
 		if len(list) >= maxEnc {
 			break
 		}
+		gm := extractGroupMeta(group)
 		for _, content := range group.Children(NamespaceMediaRSS, "content") {
 			if len(list) >= maxEnc {
 				break
 			}
 			if _, ok := content.Attr("", "url"); ok {
-				list = append(list, buildMediaContent(content, group))
+				list = append(list, buildMediaContent(content, gm))
 			}
 		}
 	}

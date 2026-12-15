@@ -46,10 +46,12 @@ type HTTPClient interface {
 
 // FetchOptions configures [SafeHTTPClient] and [NewSafeTransport].
 type FetchOptions struct {
-	Timeout              time.Duration
-	ConnectTimeout       time.Duration
-	TLSHandshakeTimeout  time.Duration
-	MaxRedirects         int
+	Timeout             time.Duration
+	ConnectTimeout      time.Duration
+	TLSHandshakeTimeout time.Duration
+	MaxRedirects        int
+	// DisableRedirects rejects all HTTP redirects (0 hops allowed).
+	DisableRedirects     bool
 	MaxResponseBytes     int64
 	UserAgent            string
 	AllowPrivateNetworks bool
@@ -87,7 +89,7 @@ func (o FetchOptions) withDefaults() FetchOptions {
 	if o.TLSHandshakeTimeout <= 0 {
 		o.TLSHandshakeTimeout = d.TLSHandshakeTimeout
 	}
-	if o.MaxRedirects <= 0 {
+	if o.MaxRedirects <= 0 && !o.DisableRedirects {
 		o.MaxRedirects = d.MaxRedirects
 	}
 	if o.MaxResponseBytes <= 0 {
@@ -374,16 +376,20 @@ func NewSafeHTTPClientWithTransport(opts FetchOptions, transport http.RoundTripp
 // once any redirect crosses an origin boundary.
 func NewSafeCheckRedirect(opts FetchOptions, initialURL string, permanentURL *string, checkDNS bool) func(*http.Request, []*http.Request) error {
 	opts = opts.withDefaults()
+	maxRedirects := opts.MaxRedirects
+	if opts.DisableRedirects {
+		maxRedirects = 0
+	}
 	recorded301 := false
 	crossedOrigin := false
 
 	return func(nextReq *http.Request, via []*http.Request) error {
-		if len(via) > opts.MaxRedirects {
+		if len(via) > maxRedirects {
 			return &Error{
 				Kind:    ErrRedirectLimit,
 				Op:      "fetch",
 				URL:     initialURL,
-				Message: fmt.Sprintf("stopped after %d redirects", opts.MaxRedirects),
+				Message: fmt.Sprintf("stopped after %d redirects", maxRedirects),
 			}
 		}
 		if _, err := ValidateFetchURL(nextReq.URL.String(), opts.AllowPrivateNetworks); err != nil {

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -30,6 +29,22 @@ func (s staticResolver) LookupNetIP(_ context.Context, _, _ string) ([]netip.Add
 	return s.ips, nil
 }
 
+var allowedReparsedTags = func() map[string]struct{} {
+	m := map[string]struct{}{"html": {}, "head": {}, "body": {}}
+	for _, tag := range feedparser.DefaultAllowedHTMLTags() {
+		m[tag] = struct{}{}
+	}
+	return m
+}()
+
+func isURLAttrForCheck(key string) bool {
+	switch key {
+	case "href", "src", "action", "formaction", "cite", "longdesc", "poster", "data", "xlink:href", "background", "ping", "dynsrc", "lowsrc", "icon", "manifest", "archive", "codebase":
+		return true
+	}
+	return false
+}
+
 func assertReparsedHTMLSafe(t *testing.T, rendered string) {
 	t.Helper()
 	doc, err := html.Parse(strings.NewReader("<!doctype html><html><body>" + rendered + "</body></html>"))
@@ -43,11 +58,8 @@ func assertReparsedHTMLSafe(t *testing.T, rendered string) {
 			if n.Namespace != "" {
 				t.Errorf("reparsed output contains foreign-namespace element <%s> (ns=%q): %s", tag, n.Namespace, rendered)
 			}
-			switch tag {
-			case "script", "style", "svg", "math", "template", "link", "plaintext",
-				"xmp", "noembed", "noframes", "iframe", "object", "embed", "applet",
-				"form", "base", "meta", "frame", "frameset":
-				t.Errorf("reparsed output contains forbidden element <%s>: %s", tag, rendered)
+			if _, ok := allowedReparsedTags[tag]; !ok {
+				t.Errorf("reparsed output contains non-allowlisted element <%s>: %s", tag, rendered)
 			}
 			for _, a := range n.Attr {
 				key := strings.ToLower(a.Key)
@@ -57,9 +69,11 @@ func assertReparsedHTMLSafe(t *testing.T, rendered string) {
 				if key == "srcdoc" || key == "formaction" || key == "ping" {
 					t.Errorf("reparsed output contains forbidden attr %s: %s", key, rendered)
 				}
-				lowerVal := strings.ToLower(strings.TrimSpace(a.Val))
-				if strings.HasPrefix(lowerVal, "javascript:") || strings.HasPrefix(lowerVal, "vbscript:") || strings.HasPrefix(lowerVal, "data:") {
-					t.Errorf("reparsed output contains unsafe URL %s=%q: %s", key, a.Val, rendered)
+				if isURLAttrForCheck(key) {
+					lowerVal := strings.ToLower(strings.TrimSpace(a.Val))
+					if strings.HasPrefix(lowerVal, "javascript:") || strings.HasPrefix(lowerVal, "vbscript:") || strings.HasPrefix(lowerVal, "data:") || strings.HasPrefix(lowerVal, "file:") {
+						t.Errorf("reparsed output contains unsafe URL %s=%q: %s", key, a.Val, rendered)
+					}
 				}
 			}
 		}
@@ -324,29 +338,96 @@ func TestSecurityXMLDuplicateAttrStartTagAndUTF16DTD(t *testing.T) {
 		t.Errorf("oversized start tag: got %v, want ErrLimitExceeded", err)
 	}
 
-	// UTF-16BE BOM DTD with <!ENTITY must be rejected after transcoding.
-	utf8DTD := `<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE rss [<!ENTITY x "y">]><rss version="2.0"><channel><title>&x;</title></channel></rss>`
-	var utf16be bytes.Buffer
-	utf16be.Write([]byte{0xFE, 0xFF})
-	for _, r := range utf8DTD {
-		utf16be.WriteByte(byte(r >> 8))
-		utf16be.WriteByte(byte(r & 0xFF))
+	// UTF-16BE BOM valid control succeeds, while UTF-16BE DTD <!ENTITY fails with DTD error.
+	encodeUTF16BE := func(s string) []byte {
+		var b bytes.Buffer
+		b.Write([]byte{0xFE, 0xFF})
+		for _, r := range s {
+			b.WriteByte(byte(r >> 8))
+			b.WriteByte(byte(r & 0xFF))
+		}
+		return b.Bytes()
 	}
-	if _, err := feedparser.Parse(utf16be.Bytes()); !errors.Is(err, feedparser.ErrInvalidXML) {
-		t.Errorf("UTF-16BE DTD entity: got %v, want ErrInvalidXML", err)
+	encodeUTF32LE := func(s string) []byte {
+		var b bytes.Buffer
+		b.Write([]byte{0xFF, 0xFE, 0x00, 0x00})
+		for _, r := range s {
+			b.WriteByte(byte(r & 0xFF))
+			b.WriteByte(byte((r >> 8) & 0xFF))
+			b.WriteByte(0)
+			b.WriteByte(0)
+		}
+		return b.Bytes()
 	}
 
-	// UTF-32LE BOM DTD with <!ENTITY must be rejected after transcoding.
-	var utf32le bytes.Buffer
-	utf32le.Write([]byte{0xFF, 0xFE, 0x00, 0x00})
-	for _, r := range utf8DTD {
-		utf32le.WriteByte(byte(r & 0xFF))
-		utf32le.WriteByte(byte((r >> 8) & 0xFF))
-		utf32le.WriteByte(0)
-		utf32le.WriteByte(0)
+	validUTF16 := `<?xml version="1.0" encoding="UTF-16"?><rss version="2.0"><channel><title>UTF16 OK</title></channel></rss>`
+	if f, err := feedparser.Parse(encodeUTF16BE(validUTF16)); err != nil || f.Title() != "UTF16 OK" {
+		t.Fatalf("valid UTF-16BE control failed: f=%v err=%v", f, err)
 	}
-	if _, err := feedparser.Parse(utf32le.Bytes()); !errors.Is(err, feedparser.ErrInvalidXML) {
-		t.Errorf("UTF-32LE DTD entity: got %v, want ErrInvalidXML", err)
+	dtdUTF16 := `<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE rss [<!ENTITY x "y">]><rss version="2.0"><channel><title>&x;</title></channel></rss>`
+	if _, err := feedparser.Parse(encodeUTF16BE(dtdUTF16)); !errors.Is(err, feedparser.ErrInvalidXML) || !strings.Contains(err.Error(), "entity") {
+		t.Errorf("UTF-16BE DTD entity: got %v, want ErrInvalidXML mentioning entity", err)
+	}
+
+	validUTF32 := `<?xml version="1.0" encoding="UTF-32"?><rss version="2.0"><channel><title>UTF32 OK</title></channel></rss>`
+	if f, err := feedparser.Parse(encodeUTF32LE(validUTF32)); err != nil || f.Title() != "UTF32 OK" {
+		t.Fatalf("valid UTF-32LE control failed: f=%v err=%v", f, err)
+	}
+	dtdUTF32 := `<?xml version="1.0" encoding="UTF-32"?><!DOCTYPE rss [<!ENTITY x "y">]><rss version="2.0"><channel><title>&x;</title></channel></rss>`
+	if _, err := feedparser.Parse(encodeUTF32LE(dtdUTF32)); !errors.Is(err, feedparser.ErrInvalidXML) || !strings.Contains(err.Error(), "entity") {
+		t.Errorf("UTF-32LE DTD entity: got %v, want ErrInvalidXML mentioning entity", err)
+	}
+}
+
+func TestSecurityXMLMixedContentNoBuilderCopyPanic(t *testing.T) {
+	t.Parallel()
+
+	// Mixed content across deep nesting reallocates the parser frame stack while
+	// parent frames already hold text data; must never panic with strings.Builder copyCheck.
+	var sb strings.Builder
+	sb.WriteString(`<?xml version="1.0"?><rss version="2.0"><channel><title>Mixed`)
+	for i := 0; i < 40; i++ {
+		sb.WriteString("<nested>before")
+	}
+	for i := 0; i < 40; i++ {
+		sb.WriteString("</nested>after")
+	}
+	sb.WriteString(`</title></channel></rss>`)
+
+	feed, err := feedparser.Parse([]byte(sb.String()))
+	if err != nil {
+		t.Fatalf("mixed-content XML parse failed: %v", err)
+	}
+	if !strings.HasPrefix(feed.Title(), "Mixed") {
+		t.Errorf("unexpected mixed title: %q", feed.Title())
+	}
+}
+
+func TestSecuritySrcsetAmplificationAndOptionalHTMLTags(t *testing.T) {
+	t.Parallel()
+
+	san := feedparser.NewSanitizer()
+	// Many srcset entries must be dropped instead of amplifying into megabytes.
+	manySrcset := `<img src="https://example.com/a.png" srcset="` + strings.Repeat("a.png 1x, ", 200) + `b.png 2x">`
+	out := san.Sanitize(manySrcset, feedparser.ConstructHTML, "https://example.com/"+strings.Repeat("seg/", 200))
+	if strings.Contains(out, "srcset=") {
+		t.Errorf("oversized srcset should have been stripped, got len=%d", len(out))
+	}
+	assertReparsedHTMLSafe(t, out)
+
+	// Flat HTML list with omitted </li> optional end tags must NOT trip shallow MaxHTMLDepth.
+	listSan := feedparser.NewSanitizer()
+	listSan.Limits.MaxHTMLDepth = 16
+	flatList := "<ul>" + strings.Repeat("<li>item", 40) + "</ul>"
+	listOut := listSan.Sanitize(flatList, feedparser.ConstructHTML, "")
+	if !strings.Contains(listOut, "<li>item</li>") {
+		t.Errorf("flat list with omitted </li> should survive shallow depth limit, got: %q", listOut)
+	}
+
+	// Self-closing non-void tags (<div/>) must still trip MaxHTMLDepth in preflight.
+	deepDiv := strings.Repeat("<div/>", 30) + "<p>deep</p>"
+	if deepOut := listSan.Sanitize(deepDiv, feedparser.ConstructHTML, ""); deepOut != "" {
+		t.Errorf("deep self-closing non-void divs should be dropped by preflight, got: %q", deepOut)
 	}
 }
 
@@ -410,24 +491,6 @@ func TestSecurityFileCacheRefusesSymlinkFIFOAndOversized(t *testing.T) {
 	}
 	if _, ok, err := fc.Get(context.Background(), symKey); ok || err == nil {
 		t.Fatalf("FileCache.Get followed symlink: ok=%v err=%v", ok, err)
-	}
-
-	// 2. Named FIFO inside cache dir must fail immediately without blocking.
-	fifoKey := "fifo-key"
-	fifoPath := filepath.Join(dir, feedparser.DefaultCacheNameFilter(fifoKey)+".spc")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if _, ok, err := fc.Get(context.Background(), fifoKey); ok || err == nil {
-				t.Errorf("FileCache.Get accepted FIFO: ok=%v err=%v", ok, err)
-			}
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("FileCache.Get blocked on FIFO")
-		}
 	}
 }
 

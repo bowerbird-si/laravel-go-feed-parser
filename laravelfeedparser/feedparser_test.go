@@ -431,6 +431,36 @@ func TestParserOptionsPropagateLimitsToLaravelHTTPTransport(t *testing.T) {
 	client.Get("/go").AssertStatus(http.StatusRequestEntityTooLarge)
 }
 
+func TestLaravelZeroMaxRedirectsBlocksAllRedirects(t *testing.T) {
+	t.Parallel()
+
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{
+			laravelfeedparser.New(func(cfg *laravelfeedparser.Config) {
+				cfg.CacheEnabled = false
+				cfg.MaxRedirects = 0
+			}),
+		},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/go", func(r *web.Request) *web.Response {
+					_, err := laravelfeedparser.Fetch(r, "https://example.com/start")
+					if errors.Is(err, feedparser.ErrRedirectLimit) {
+						return web.Text("redirect-blocked").WithStatus(http.StatusLoopDetected)
+					}
+					return web.Text("unexpected").WithStatus(http.StatusInternalServerError)
+				})
+			},
+		},
+	})
+
+	httpclienttest.New(client).PreventStrayRequests().
+		Respond("https://example.com/start", httpclienttest.Status(http.StatusFound).WithHeader("Location", "https://example.com/next")).
+		Respond("https://example.com/next", httpclienttest.Text(testRSS).WithHeader("Content-Type", "application/rss+xml"))
+
+	client.Get("/go").AssertStatus(http.StatusLoopDetected)
+}
+
 func TestLaravelMultiHopRedirectScrubsCredentials(t *testing.T) {
 	t.Parallel()
 
