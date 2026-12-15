@@ -1,0 +1,81 @@
+tagline = "Go port of simplepie/simplepie: RSS/Atom feed parser, HTML sanitiser, and autodiscovery."
+lead = "Parses RSS 0.9x/1.0/2.0 and Atom 0.3/1.0 feeds with Dublin Core, iTunes, Media RSS, GeoRSS, and content:encoded namespaces, normalises dates and encodings, sanitises item HTML, discovers feeds from HTML pages, and blocks private/link-local SSRF targets by default. Verified against 94 PHP-generated fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-feed-parser"
+
+[[feature]]
+title = "RSS and Atom with common namespaces"
+text = "Parses RSS 0.90 through 2.0 and Atom 0.3/1.0 with Dublin Core, content:encoded, iTunes podcasts, Media RSS enclosures, GeoRSS coordinates, and xml:base resolution."
+
+[[feature]]
+title = "Charset detection and date normalisation"
+text = "Detects UTF-8, UTF-16, and UTF-32 BOMs plus XML declarations, transcodes legacy charsets to UTF-8, and parses W3C-DTF, RFC 2822 (with comments and multilingual months), RFC 850, and asctime dates."
+
+[[feature]]
+title = "SimplePie HTML sanitiser with XSS hardening"
+text = "Applies SimplePie tag, attribute, comment, div, relative-URL, and HTTPS-domain rules on golang.org/x/net/html while stripping all on* event handlers, srcdoc, and unsafe URL schemes."
+
+[[feature]]
+title = "HTML autodiscovery and MIME sniffing"
+text = "Sniffs mislabelled responses and locates feeds via <link>, <a>, <area>, <base href>, and body/extension heuristics up to a configurable probe cap."
+
+[[feature]]
+title = "SSRF-safe fetching and bounded parsing"
+text = "Rejects external entities and DTD expansion, bounds XML/HTML size, depth, attributes, and items, pins DNS after private/link-local IP checks on every hop, and caps redirects and gzip/deflate expansion."
+
+[[feature]]
+title = "Framework-free core plus Laravel for Go adapter"
+text = "Import the root package with only stdlib, x/net, and x/text, or register laravelfeedparser.New() to fetch through go.laravel.com/httpclient and cache in go.laravel.com/cache."
+
+[[example]]
+title = "Parse an RSS or Atom feed"
+text = "Parse raw XML bytes without any framework dependency; item HTML is sanitised by default."
+lang = "go"
+code = '''
+feed, err := feedparser.Parse([]byte(xml))
+if err != nil {
+	return err
+}
+item := feed.Item(0)
+fmt.Println(feed.Title())
+fmt.Println(item.Title())
+fmt.Println(item.Content(false))
+'''
+
+[[example]]
+title = "Fetch and cache in Laravel for Go"
+text = "Register laravelfeedparser.New() and fetch feeds through Laravel's HTTP client and cache."
+lang = "go"
+code = '''
+opts := laravel.Options{
+	Packages: []laravel.Package{
+		laravelfeedparser.New(func(cfg *laravelfeedparser.Config) {
+			cfg.CacheDuration = 30 * time.Minute
+		}),
+	},
+	Routes: laravel.Routes{
+		Web: func(route *routing.Router, _ *config.Config) {
+			route.Get("/feed", func(r *web.Request) *web.Response {
+				feed, err := laravelfeedparser.Fetch(r, "https://example.com/feed.xml")
+				if err != nil {
+					return web.Fail(err)
+				}
+				return web.Text(feed.Title())
+			})
+		},
+	},
+}
+'''
+
+[[example]]
+title = "Merge multiple feeds sorted by date"
+text = "Combine parsed feeds with an optional per-feed item limit."
+lang = "go"
+code = '''
+a, _ := feedparser.Parse([]byte(feedA))
+b, _ := feedparser.Parse([]byte(feedB))
+
+merged := feedparser.MergeItems([]*feedparser.Feed{a, b}, 0, 0, 1)
+for _, item := range merged {
+	fmt.Println(item.Title(), item.Date())
+}
+'''

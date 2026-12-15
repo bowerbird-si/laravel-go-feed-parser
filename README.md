@@ -4,12 +4,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-feed-parser/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-feed-parser/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/laravel-go-feed-parser/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2094%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT AND BSD-3-Clause](https://img.shields.io/badge/licence-MIT%20AND%20BSD--3--Clause-blue?style=flat)](#status-and-licence)
 <!-- /kit:badges -->
 
-Go port of [`simplepie/simplepie`](https://github.com/simplepie/simplepie): fault-tolerant RSS and Atom feed parser, HTML sanitiser, and feed autodiscovery.
+Go port of [`simplepie/simplepie`](https://github.com/simplepie/simplepie): fault-tolerant RSS and Atom feed parser, HTML sanitiser, feed autodiscovery, and SSRF-safe fetcher for Go and Laravel for Go.
 
-It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
-that PHP itself generates.
-
-**Status:** in development, not released yet.
+It parses RSS 0.9x/1.0/2.0 and Atom 0.3/1.0 feeds with Dublin Core, iTunes, Media RSS, GeoRSS, and `content:encoded` namespaces, normalises dates and character encodings, sanitises item HTML, and ships a framework-free core package (`feedparser`) alongside a Laravel for Go adapter (`laravelfeedparser`).
 
 ## Quick start
 
@@ -23,17 +20,60 @@ package feedparser_test
 import (
 	"fmt"
 
-	"github.com/bowerbird-si/laravel-go-feed-parser"
+	feedparser "github.com/bowerbird-si/laravel-go-feed-parser"
 )
 
-// The quick start: the README shows this example, and CI runs it.
-func Example() {
-	fmt.Println(feedparser.Version != "")
-	// Output: true
+func ExampleParse() {
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example Engineering Blog</title>
+    <link>https://example.com/blog</link>
+    <description>Synthetic feed for documentation.</description>
+    <item>
+      <title>First Release</title>
+      <link>https://example.com/blog/first-release</link>
+      <pubDate>Tue, 15 Dec 2026 10:30:00 GMT</pubDate>
+      <description>&lt;p&gt;Hello &lt;strong&gt;world&lt;/strong&gt;.&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;</description>
+    </item>
+  </channel>
+</rss>`
+
+	feed, err := feedparser.Parse([]byte(xml))
+	if err != nil {
+		panic(err)
+	}
+	item := feed.Item(0)
+	fmt.Println(feed.Title())
+	fmt.Println(item.Title())
+	fmt.Println(item.Content(false))
+	// Output:
+	// Example Engineering Blog
+	// First Release
+	// <p>Hello <strong>world</strong>.</p>
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+The same code lives in [`example_test.go`](example_test.go) and runs in CI. For Laravel for Go applications, register `laravelfeedparser.New()` in `laravel.Options.Packages` (compiled in [`laravelfeedparser/example_test.go`](laravelfeedparser/example_test.go)):
+
+```go
+opts := laravel.Options{
+	Packages: []laravel.Package{
+		laravelfeedparser.New(),
+	},
+	Routes: laravel.Routes{
+		Web: func(route *routing.Router, _ *config.Config) {
+			route.Get("/feed", func(r *web.Request) *web.Response {
+				feed, err := laravelfeedparser.Fetch(r, "https://example.com/feed.xml")
+				if err != nil {
+					return web.Fail(err)
+				}
+				return web.Text(feed.Title())
+			})
+		},
+	},
+}
+```
 
 ## PHP parity
 
@@ -49,11 +89,18 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+Every deliberate difference recorded in [`parity.toml`](parity.toml):
+
+- **Legacy media embed helpers (`enclosure.legacy_embed`)**: `Enclosure::embed()`, `Enclosure::native_embed()`, and `Misc::output_javascript()` are omitted because they generated deprecated Flash, Windows Media Player, and QuickTime HTML/JS embed markup. Render `<audio>` or `<video>` tags from the typed `Enclosure` accessors instead.
+- **Legacy direct cache drivers (`cache.legacy_drivers`)**: SimplePie's direct File, MySQL, Memcache, Memcached, and Redis cache drivers are replaced by the pluggable `Cache` interface (`MemoryCache` and SHA-256 atomic `FileCache` in core) plus `laravelfeedparser`, which stores entries in any configured `go.laravel.com/cache` store.
+- **PHP runtime-specific APIs (`misc.legacy_php_apis`)**: `Registry` class overrides, `force_fsockopen()`, `set_curl_options()`, `handle_content_type()`, `get_favicon()`, `set_image_handler()`, locale-dependent `get_local_date()`, and optional microformats2 (`mf2`) are replaced by idiomatic Go options, interfaces, and stdlib/framework primitives.
+- **Hardened security defaults**: remote fetching blocks private, loopback, and link-local IP addresses after DNS resolution (with pinned IP dialing) and on every redirect, disables implicit environment proxies, and caps redirects and gzip/deflate expansion; XML parsing rejects `<!ENTITY` declarations and enforces document, depth, element, attribute, and item bounds; the HTML sanitiser additionally strips all `on*` event attributes, `iframe[srcdoc]`, and `javascript:`/`vbscript:`/`data:` URLs by default.
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-feed-parser/blob/main/docs/index.md).
+Install the module with `go get github.com/bowerbird-si/laravel-go-feed-parser`. The root package (`feedparser`) depends only on the Go standard library, `golang.org/x/net`, and `golang.org/x/text`. Import `github.com/bowerbird-si/laravel-go-feed-parser/laravelfeedparser` for Laravel for Go HTTP client, cache, and `FEED_PARSER_*` environment variable integration.
+
+See the [guide](docs/index.md), [configuration reference](docs/configuration.md), [migration guide](docs/migrating-from-php.md), and [security notes](docs/security.md).
 
 ## Compatibility
 
@@ -64,7 +111,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-feed-parser/blob/main
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-25 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+30 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -83,7 +130,7 @@ sure, open an issue first.
 
 ## Credits
 
-Based on [simplepie/simplepie](https://github.com/simplepie/simplepie). Its licence notice is in [NOTICE](NOTICE).
+Based on [simplepie/simplepie](https://github.com/simplepie/simplepie). Its copyright and BSD-3-Clause licence notice are in [NOTICE](NOTICE) and [LICENSES/BSD-3-Clause.txt](LICENSES/BSD-3-Clause.txt).
 
 ## Status and licence
 
