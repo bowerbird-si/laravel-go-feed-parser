@@ -17,7 +17,7 @@ source = "github.com/bowerbird-si/laravel-rust-feed-parser@5c19ef7cfd37abe6d8d0a
 path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
 [[ability]]
@@ -520,7 +520,11 @@ id = "fetch.http_client"
 upstream = "SimplePie HTTP client fetching, Accept/User-Agent headers, conditional 304, status_code() and permanent 301 tracking"
 status = "covered"
 core = true
-tests = ["fetch_cache_test.go::TestFetchConditional304AndCacheAndPermanent301"]
+tests = [
+  "fetch_cache_test.go::TestFetchConditional304AndCacheAndPermanent301",
+  "laravelfeedparser/feedparser_test.go::TestFetchCacheConditionalAndAutodiscovery",
+  "laravelfeedparser/feedparser_test.go::TestRealHTTPServerWithAllowPrivateNetworksAndPermanent301",
+]
 
 [[ability]]
 id = "fetch.security_and_limits"
@@ -532,17 +536,21 @@ tests = [
   "security_test.go::TestSecurityXMLBounds",
   "security_test.go::TestSecurityBlockedIPsAndSchemes",
   "security_test.go::TestSecuritySSRFPostDNSAndRedirectAndDecompression",
+  "laravelfeedparser/feedparser_test.go::TestSSRFRedirectBoundsAndGzipBombThroughLaravelHTTPClient",
+  "laravelfeedparser/feedparser_test.go::TestSSRFPostDNSBlockedOnRealTransport",
 ]
 
 [[ability]]
 id = "cache.feed_cache"
 upstream = "SimplePie feed and autodiscovery cache (enable_cache, cache_duration, autodiscovery_cache_duration, force_cache_fallback, Laravel cache store)"
-status = "planned"
+status = "covered"
 core = true
 tests = [
   "fetch_cache_test.go::TestFetchConditional304AndCacheAndPermanent301",
   "fetch_cache_test.go::TestFetchForceCacheFallback",
   "security_test.go::TestSecurityFileCacheNoPathTraversal",
+  "laravelfeedparser/feedparser_test.go::TestFetchCacheConditionalAndAutodiscovery",
+  "laravelfeedparser/feedparser_test.go::TestNamedCacheStoreAndFetchAllAndParse",
 ]
 
 [[ability]]
