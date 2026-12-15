@@ -40,12 +40,18 @@ Pass functional options to `feedparser.New(...)`, `feedparser.Parse(...)`, `feed
 | `MaxItems` | `10,000` | Excessive `<item>` / `<entry>` memory growth |
 | `MaxAttributesPerElement` | `256` | Attribute-flood XML elements |
 | `MaxTotalElements` | `250,000` | Element-flood XML documents |
+| `MaxStartTagBytes` | `64 KiB` | Oversized XML start tags before attribute allocation |
+| `MaxEnclosuresPerItem` | `256` | Per-item enclosure multiplication |
 | `MaxHTMLInputBytes` | `5 MiB` | Oversized HTML fragments in sanitiser/locator |
-| `MaxHTMLNodes` | `100,000` | DOM traversal bombs |
+| `MaxHTMLNodes` | `100,000` | Pre-flight token and DOM traversal bombs |
 | `MaxHTMLDepth` | `128` | Deeply nested HTML trees |
+| `MaxURLLength` | `8,192` | Oversized resolved URLs |
+| `MaxDiscoveryCandidates` | `512` | Candidate link fan-out during HTML discovery |
+| `MaxDiscoveryBytes` | `1 MiB` | Aggregate retained URL bytes during HTML discovery |
 | `MaxRedirects` | `5` | Redirect loops and chains |
 | `MaxCheckedFeeds` | `10` | Autodiscovery SSRF fan-out |
 | `MaxResponseBytes` | `10 MiB` | Oversized responses and gzip/deflate decompression bombs |
+| `MaxCacheEnvelopeBytes` | `24 MiB` | Oversized cached payloads before JSON decoding |
 | `MaxEncodingAttempts` | `8` | Repeated transcoding passes |
 
 ## Laravel for Go environment variables (`laravelfeedparser`)
@@ -79,18 +85,18 @@ Pass functional options to `feedparser.New(...)`, `feedparser.Parse(...)`, `feed
 
 ## Sentinel errors
 
-All package errors wrap `*feedparser.Error` and match sentinel errors via `errors.Is`:
+Parser, fetch, validation, and configuration errors are returned as `*feedparser.Error` values (inspectable via `errors.As`) that match these sentinel errors via `errors.Is`. Low-level `FileCache` I/O failures may also return wrapped `os` errors.
 
 | Sentinel | Trigger |
 | --- | --- |
 | `ErrInvalidConfig` | Invalid option, negative/excessive limit, CR/LF in header/prefix, or bad env var |
-| `ErrBlockedURL` | Non-`http`/`https` scheme, `localhost`, or private/link-local/reserved IP (initial URL or redirect) |
+| `ErrBlockedURL` | Non-`http`/`https` scheme, URL credentials (userinfo), `localhost`, scoped IPv6 zone, or private/link-local/reserved IP (initial URL or redirect) |
 | `ErrRedirectLimit` | Redirect hops exceeded `MaxRedirects` |
-| `ErrLimitExceeded` | Document, response, decompressed body, nesting depth, attribute count, element count, or item count exceeded `Limits` |
+| `ErrLimitExceeded` | Document, start tag, response, decompressed body, cache envelope, nesting depth, attribute count, element count, or item count exceeded `Limits` |
 | `ErrFetchFailed` | DNS failure, TCP/TLS dial error, timeout, or I/O failure |
 | `ErrHTTPStatus` | Upstream returned an unsupported HTTP status (such as 404 or 503) |
 | `ErrAutodiscoveryFailed` | URL returned non-feed content and no valid feed could be discovered |
-| `ErrInvalidXML` | Malformed XML or forbidden `<!ENTITY` / DTD entity declarations |
+| `ErrEmptyBody` | Input document or HTTP response body is empty |
+| `ErrInvalidXML` | Malformed XML, duplicate XML attributes, or forbidden `<!ENTITY` / DTD entity declarations |
 | `ErrNotAFeed` | Valid XML whose root element is not RSS, RDF, or Atom |
 | `ErrEncoding` | Input could not be transcoded to UTF-8 |
-| `ErrCache` | Cache directory/file failure in `FileCache` |

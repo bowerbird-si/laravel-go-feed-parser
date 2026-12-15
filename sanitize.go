@@ -1,10 +1,12 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
 import (
 	"bytes"
 	"encoding/base64"
+	"io"
 	"maps"
 	"net/url"
 	"regexp"
@@ -16,12 +18,20 @@ import (
 )
 
 // Sanitizer cleans untrusted feed HTML, XHTML, text, base64, and IRI
-// constructs following SimplePie's ruleset with hardened XSS protections.
+// constructs following SimplePie's ruleset with hardened allowlist and XSS
+// protections.
 //
 // PHP equivalent: SimplePie\Sanitize.
 type Sanitizer struct {
 	// RemoveDiv unwraps the outer <div> wrapper from HTML/XHTML constructs (default: true).
 	RemoveDiv bool
+	// EnforceAllowlist restricts surviving HTML elements to a positive allowlist
+	// of passive HTML elements, dropping foreign namespaces (SVG, MathML) and
+	// dangerous elements such as <link>, <template>, and <plaintext> (default: true).
+	EnforceAllowlist bool
+	// AllowedHTMLTags optionally overrides the passive HTML element allowlist
+	// when EnforceAllowlist is true. Empty uses [DefaultAllowedHTMLTags].
+	AllowedHTMLTags []string
 	// StripHTMLTags lists tag names to strip (default: SimplePie's 19 tags).
 	StripHTMLTags []string
 	// EncodeInsteadOfStrip HTML-encodes stripped tags instead of removing them (default: false).
@@ -32,13 +42,14 @@ type Sanitizer struct {
 	// to StripAttributes (default: true for XSS hardening).
 	StripAllEventHandlers bool
 	// BlockUnsafeURLSchemes removes URL attributes using javascript:, vbscript:,
-	// data:, or file: schemes (default: true for XSS hardening).
+	// data:, or file: schemes, removes iframe[srcdoc], and validates srcset URLs
+	// (default: true for XSS hardening).
 	BlockUnsafeURLSchemes bool
 	// RenameAttributes lists attribute names to rename to `data-sanitized-<name>`.
 	RenameAttributes []string
 	// AddAttributes maps tag names to attributes added to matching elements.
 	AddAttributes map[string]map[string]string
-	// StripComments removes HTML comments when true (default: false).
+	// StripComments removes HTML comments when true (default: true for XSS hardening).
 	StripComments bool
 	// OutputEncoding is the target character encoding (default: "UTF-8").
 	OutputEncoding string
@@ -46,8 +57,24 @@ type Sanitizer struct {
 	ReplaceURLAttributes map[string][]string
 	// HTTPSDomains lists domain suffixes forced from http:// to https://.
 	HTTPSDomains []string
-	// Limits bounds HTML input size, DOM node count, and nesting depth.
+	// Limits bounds HTML input size, pre-flight token count, DOM node count, and nesting depth.
 	Limits Limits
+}
+
+// DefaultAllowedHTMLTags returns a copy of the default positive allowlist of
+// passive HTML elements permitted in sanitised feed content.
+func DefaultAllowedHTMLTags() []string {
+	return []string{
+		"a", "abbr", "acronym", "address", "area", "article", "aside", "audio",
+		"b", "bdi", "bdo", "big", "blockquote", "br", "caption", "cite", "code",
+		"col", "colgroup", "data", "dd", "del", "details", "dfn", "div", "dl",
+		"dt", "em", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4",
+		"h5", "h6", "header", "hgroup", "hr", "i", "img", "ins", "kbd", "li",
+		"main", "map", "mark", "nav", "ol", "p", "picture", "pre", "q", "rp",
+		"rt", "ruby", "s", "samp", "section", "small", "source", "span", "strike",
+		"strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th",
+		"thead", "time", "tr", "track", "tt", "u", "ul", "var", "video", "wbr",
+	}
 }
 
 // DefaultStripHTMLTags returns a copy of SimplePie's default stripped HTML tags.
@@ -96,11 +123,13 @@ func DefaultReplaceURLAttributes() map[string][]string {
 	}
 }
 
-// NewSanitizer returns a [*Sanitizer] configured with SimplePie's default rules
-// plus event-handler and unsafe-URL-scheme hardening.
+// NewSanitizer returns a [*Sanitizer] configured with SimplePie's rules plus
+// positive passive-HTML element allowlisting, comment stripping, event-handler
+// stripping, and unsafe-URL-scheme blocking.
 func NewSanitizer() *Sanitizer {
 	return &Sanitizer{
 		RemoveDiv:             true,
+		EnforceAllowlist:      true,
 		StripHTMLTags:         DefaultStripHTMLTags(),
 		EncodeInsteadOfStrip:  false,
 		StripAttributes:       DefaultStripAttributes(),
@@ -108,7 +137,7 @@ func NewSanitizer() *Sanitizer {
 		BlockUnsafeURLSchemes: true,
 		RenameAttributes:      nil,
 		AddAttributes:         DefaultAddAttributes(),
-		StripComments:         false,
+		StripComments:         true,
 		OutputEncoding:        "UTF-8",
 		ReplaceURLAttributes:  DefaultReplaceURLAttributes(),
 		Limits:                DefaultLimits(),
@@ -121,6 +150,7 @@ func (s *Sanitizer) Clone() *Sanitizer {
 		return NewSanitizer()
 	}
 	cp := *s
+	cp.AllowedHTMLTags = slices.Clone(s.AllowedHTMLTags)
 	cp.StripHTMLTags = slices.Clone(s.StripHTMLTags)
 	cp.StripAttributes = slices.Clone(s.StripAttributes)
 	cp.RenameAttributes = slices.Clone(s.RenameAttributes)
@@ -143,7 +173,6 @@ func (s *Sanitizer) Clone() *Sanitizer {
 var (
 	reMaybeHTML    = regexp.MustCompile(`(&(#(x[0-9a-fA-F]+|[0-9]+)|[a-zA-Z0-9]+)|</[A-Za-z][^\x09\x0A\x0B\x0C\x0D\x20/>]*[^>]*>)`)
 	reStripHTMLDoc = regexp.MustCompile(`(?is)</?(?:html|body)[^>]*?>`)
-	reOpeningDiv   = regexp.MustCompile(`^<div(?:\s+[^>]*)?>`)
 )
 
 // HTTPSURL rewrites http:// URLs to https:// when the host matches any
@@ -175,7 +204,8 @@ func (s *Sanitizer) HTTPSURL(rawURL string) string {
 }
 
 // Sanitize cleans data according to constructType and resolves relative URLs
-// against base.
+// against base. Unknown or base64-only constructs are HTML-escaped as text so
+// active markup cannot bypass sanitisation.
 //
 // PHP equivalent: SimplePie\Sanitize::sanitize().
 func (s *Sanitizer) Sanitize(data string, constructType ConstructType, base string) string {
@@ -198,6 +228,11 @@ func (s *Sanitizer) Sanitize(data string, constructType ConstructType, base stri
 	}
 
 	if constructType&ConstructBase64 != 0 {
+		// Bound base64 input before decoding to avoid unbounded allocation.
+		maxB64 := (limits.MaxHTMLInputBytes * 4 / 3) + 64
+		if len(data) > maxB64 {
+			data = data[:maxB64]
+		}
 		decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.ReplaceAll(data, "\n", ""), "\r", ""))
 		if err != nil {
 			// Fallback to lenient decoding matching PHP base64_decode.
@@ -207,6 +242,16 @@ func (s *Sanitizer) Sanitize(data string, constructType ConstructType, base stri
 		} else {
 			data = string(decoded)
 		}
+		// Never return raw unescaped decoded markup for base64-only constructs.
+		if constructType&(ConstructHTML|ConstructXHTML|ConstructText|ConstructIRI) == 0 {
+			constructType |= ConstructText
+		}
+	}
+
+	// Any construct without an explicit HTML/XHTML/Text/IRI flag falls back to
+	// escaped text so publisher-controlled MIME types cannot return raw HTML.
+	if constructType&(ConstructHTML|ConstructXHTML|ConstructText|ConstructIRI) == 0 {
+		constructType |= ConstructText
 	}
 
 	if constructType&(ConstructHTML|ConstructXHTML) != 0 {
@@ -217,11 +262,15 @@ func (s *Sanitizer) Sanitize(data string, constructType ConstructType, base stri
 	}
 
 	if constructType&ConstructIRI != 0 {
-		if abs, ok := AbsolutizeURL(data, base); ok {
-			data = abs
-		}
 		if s.BlockUnsafeURLSchemes && isUnsafeURLScheme(data) {
 			data = ""
+		} else {
+			if abs, ok := AbsolutizeURL(data, base); ok {
+				data = abs
+			}
+			if s.BlockUnsafeURLSchemes && isUnsafeURLScheme(data) {
+				data = ""
+			}
 		}
 	}
 
@@ -238,12 +287,79 @@ func (s *Sanitizer) Sanitize(data string, constructType ConstructType, base stri
 	return data
 }
 
+// preflightHTMLBudget runs a streaming html.Tokenizer pass over raw BEFORE
+// html.Parse / html.ParseFragment allocates a full DOM tree, rejecting inputs
+// that exceed limits.MaxHTMLNodes tokens, limits.MaxHTMLDepth nesting, or
+// limits.MaxAttributesPerElement attributes on a single element.
+func preflightHTMLBudget(raw []byte, limits Limits) bool {
+	z := html.NewTokenizer(bytes.NewReader(raw))
+	tokens := 0
+	depth := 0
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			return z.Err() == io.EOF
+		}
+		tokens++
+		if tokens > limits.MaxHTMLNodes {
+			return false
+		}
+		switch tt {
+		case html.StartTagToken:
+			tn, hasAttr := z.TagName()
+			if !isHTML5VoidElement(strings.ToLower(string(tn))) {
+				depth++
+				if depth > limits.MaxHTMLDepth {
+					return false
+				}
+			}
+			if hasAttr {
+				attrs := 0
+				for {
+					_, _, more := z.TagAttr()
+					attrs++
+					if attrs > limits.MaxAttributesPerElement {
+						return false
+					}
+					if !more {
+						break
+					}
+				}
+			}
+		case html.SelfClosingTagToken:
+			_, hasAttr := z.TagName()
+			if hasAttr {
+				attrs := 0
+				for {
+					_, _, more := z.TagAttr()
+					attrs++
+					if attrs > limits.MaxAttributesPerElement {
+						return false
+					}
+					if !more {
+						break
+					}
+				}
+			}
+		case html.EndTagToken:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+}
+
 func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base string, limits Limits) string {
 	cleaned := reStripHTMLDoc.ReplaceAllString(raw, "")
 	isXHTML := constructType&ConstructXHTML != 0 && constructType&ConstructHTML == 0
 	wrapped := cleaned
 	if !isXHTML {
 		wrapped = "<div>" + cleaned + "</div>"
+	}
+
+	// Enforce token/depth/attribute budgets BEFORE html.ParseFragment allocates a DOM tree.
+	if !preflightHTMLBudget([]byte(wrapped), limits) {
+		return ""
 	}
 
 	// Parse inside a <body> context using HTML5 parser.
@@ -269,6 +385,7 @@ func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base s
 			stripTagSet[t] = struct{}{}
 		}
 	}
+	allowedTagSet := s.buildAllowedTagSet(stripTagSet)
 	stripAttrSet := make(map[string]struct{}, len(s.StripAttributes))
 	for _, a := range s.StripAttributes {
 		a = strings.ToLower(strings.TrimSpace(a))
@@ -285,30 +402,77 @@ func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base s
 	}
 
 	nodeCount := 0
-	s.walkAndSanitize(container, 0, &nodeCount, limits, constructType, base, stripTagSet, stripAttrSet, renameAttrSet)
+	s.walkAndSanitize(container, 0, &nodeCount, limits, constructType, base, stripTagSet, allowedTagSet, stripAttrSet, renameAttrSet)
 
-	// Render the first child (matching SimplePie: $div = $body->firstChild; saveHTML($div)).
-	hadEmptyP := strings.Contains(strings.ToLower(cleaned), "<p></p>")
-	var buf bytes.Buffer
-	if container.FirstChild != nil {
-		if !isXHTML && container.FirstChild.Type == html.ElementNode && container.FirstChild.Data == "div" && container.FirstChild.NextSibling == nil {
-			renderHTMLNode(&buf, container.FirstChild, hadEmptyP)
+	// Unwrap or preserve the synthetic outer <div> at the DOM level.
+	renderRoot := container
+	if container.FirstChild != nil &&
+		container.FirstChild.Type == html.ElementNode &&
+		strings.EqualFold(container.FirstChild.Data, "div") &&
+		container.FirstChild.NextSibling == nil {
+		if s.RemoveDiv {
+			renderRoot = container.FirstChild
 		} else {
-			for c := container.FirstChild; c != nil; c = c.NextSibling {
-				renderHTMLNode(&buf, c, hadEmptyP)
-			}
+			container.FirstChild.Attr = nil
 		}
 	}
 
-	out := strings.TrimSpace(buf.String())
-	if s.RemoveDiv {
-		out = reOpeningDiv.ReplaceAllString(out, "")
-		out = strings.TrimSuffix(out, "</div>")
-	} else {
-		out = reOpeningDiv.ReplaceAllString(out, "<div>")
+	hadEmptyP := strings.Contains(strings.ToLower(cleaned), "<p></p>")
+	var buf bytes.Buffer
+	for c := renderRoot.FirstChild; c != nil; c = c.NextSibling {
+		renderHTMLNode(&buf, c, hadEmptyP)
 	}
-	out = strings.ReplaceAll(out, "</source>", "")
+	if !s.RemoveDiv && renderRoot == container && container.FirstChild != nil &&
+		container.FirstChild.Type == html.ElementNode &&
+		strings.EqualFold(container.FirstChild.Data, "div") &&
+		container.FirstChild.NextSibling == nil {
+		// Handled by rendering container.FirstChild directly via loop above.
+	}
+
+	out := strings.ReplaceAll(strings.TrimSpace(buf.String()), "</source>", "")
 	return strings.TrimSpace(out)
+}
+
+func (s *Sanitizer) buildAllowedTagSet(stripTags map[string]struct{}) map[string]struct{} {
+	if !s.EnforceAllowlist {
+		return nil
+	}
+	baseList := s.AllowedHTMLTags
+	if len(baseList) == 0 {
+		baseList = DefaultAllowedHTMLTags()
+	}
+	allowed := make(map[string]struct{}, len(baseList)+len(s.AddAttributes))
+	for _, t := range baseList {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" && !isAlwaysDropSubtreeTag(t) {
+			allowed[t] = struct{}{}
+		}
+	}
+	// If a caller explicitly removed a non-foreign tag from StripHTMLTags and
+	// configured AddAttributes for it (e.g. sandboxed <iframe>), admit it.
+	for tag := range s.AddAttributes {
+		t := strings.ToLower(strings.TrimSpace(tag))
+		if t == "" || isAlwaysDropSubtreeTag(t) {
+			continue
+		}
+		if _, stripped := stripTags[t]; !stripped {
+			allowed[t] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+// isAlwaysDropSubtreeTag lists foreign-content roots and raw-text/active HTML
+// elements whose entire subtrees are dropped when EnforceAllowlist is active.
+func isAlwaysDropSubtreeTag(tag string) bool {
+	switch tag {
+	case "svg", "math", "script", "style", "template", "plaintext",
+		"xmp", "noembed", "noframes", "title", "textarea", "noscript",
+		"link", "base", "meta", "object", "embed", "applet", "param",
+		"frame", "frameset":
+		return true
+	}
+	return false
 }
 
 func (s *Sanitizer) walkAndSanitize(
@@ -319,11 +483,11 @@ func (s *Sanitizer) walkAndSanitize(
 	constructType ConstructType,
 	base string,
 	stripTags map[string]struct{},
+	allowedTags map[string]struct{},
 	stripAttrs map[string]struct{},
 	renameAttrs map[string]struct{},
 ) {
 	if depth > limits.MaxHTMLDepth {
-		// Prune excessively deep subtrees to protect against stack/memory exhaustion.
 		for c := parent.FirstChild; c != nil; {
 			next := c.NextSibling
 			parent.RemoveChild(c)
@@ -350,7 +514,7 @@ func (s *Sanitizer) walkAndSanitize(
 			continue
 
 		case html.DoctypeNode:
-			if _, strip := stripTags["doctype"]; strip {
+			if _, strip := stripTags["doctype"]; strip || s.EnforceAllowlist {
 				parent.RemoveChild(child)
 			}
 			child = next
@@ -358,20 +522,27 @@ func (s *Sanitizer) walkAndSanitize(
 
 		case html.ElementNode:
 			tag := strings.ToLower(child.Data)
+
+			// Always drop foreign-namespace elements (SVG, MathML) completely.
+			if s.EnforceAllowlist && (child.Namespace != "" || tag == "svg" || tag == "math") {
+				parent.RemoveChild(child)
+				child = next
+				continue
+			}
+
 			if _, shouldStrip := stripTags[tag]; shouldStrip {
-				if !s.EncodeInsteadOfStrip && (tag == "script" || tag == "style") {
+				if !s.EncodeInsteadOfStrip && (tag == "script" || tag == "style" || (s.EnforceAllowlist && isAlwaysDropSubtreeTag(tag))) {
 					parent.RemoveChild(child)
 					child = next
 					continue
 				}
 				// First sanitize children before unwrapping so nested dangerous elements are removed.
-				s.walkAndSanitize(child, depth+1, nodeCount, limits, constructType, base, stripTags, stripAttrs, renameAttrs)
+				s.walkAndSanitize(child, depth+1, nodeCount, limits, constructType, base, stripTags, allowedTags, stripAttrs, renameAttrs)
 
 				if s.EncodeInsteadOfStrip && tag != "script" && tag != "style" {
 					openText := formatEncodedOpenTag(tag, child.Attr, constructType)
 					parent.InsertBefore(&html.Node{Type: html.TextNode, Data: openText}, child)
 				}
-				// Move all children before child.
 				for gc := child.FirstChild; gc != nil; {
 					gcNext := gc.NextSibling
 					child.RemoveChild(gc)
@@ -386,9 +557,30 @@ func (s *Sanitizer) walkAndSanitize(
 				continue
 			}
 
+			if s.EnforceAllowlist {
+				if isAlwaysDropSubtreeTag(tag) {
+					parent.RemoveChild(child)
+					child = next
+					continue
+				}
+				if _, ok := allowedTags[tag]; !ok {
+					// Unknown non-active element: sanitize and unwrap its safe children.
+					s.walkAndSanitize(child, depth+1, nodeCount, limits, constructType, base, stripTags, allowedTags, stripAttrs, renameAttrs)
+					for gc := child.FirstChild; gc != nil; {
+						gcNext := gc.NextSibling
+						child.RemoveChild(gc)
+						parent.InsertBefore(gc, child)
+						gc = gcNext
+					}
+					parent.RemoveChild(child)
+					child = next
+					continue
+				}
+			}
+
 			// Rename, strip, add, and rewrite attributes on surviving elements.
 			s.sanitizeElementAttrs(child, tag, base, stripTags, stripAttrs, renameAttrs)
-			s.walkAndSanitize(child, depth+1, nodeCount, limits, constructType, base, stripTags, stripAttrs, renameAttrs)
+			s.walkAndSanitize(child, depth+1, nodeCount, limits, constructType, base, stripTags, allowedTags, stripAttrs, renameAttrs)
 		}
 
 		child = next
@@ -408,7 +600,14 @@ func (s *Sanitizer) sanitizeElementAttrs(
 
 	filtered := make([]html.Attribute, 0, len(n.Attr))
 	for _, a := range n.Attr {
+		// Drop namespaced attributes (e.g., xlink:href) under allowlist hardening.
+		if s.EnforceAllowlist && a.Namespace != "" {
+			continue
+		}
 		key := strings.ToLower(a.Key)
+		if !isSafeHTMLAttrName(key) {
+			continue
+		}
 
 		// Rename attributes first (matching SimplePie order: rename_attributes -> strip_attributes -> add_attributes -> replace_urls).
 		if _, shouldRename := renameAttrs[key]; shouldRename {
@@ -422,13 +621,24 @@ func (s *Sanitizer) sanitizeElementAttrs(
 		if s.StripAllEventHandlers && isEventHandlerAttr(key) {
 			continue
 		}
-		// Block iframe srcdoc & formaction XSS vectors when hardened.
-		if s.BlockUnsafeURLSchemes && (key == "srcdoc" || (key == "formaction" && isUnsafeURLScheme(a.Val))) {
-			continue
+		if s.BlockUnsafeURLSchemes {
+			if key == "srcdoc" || key == "ping" || key == "formaction" || key == "action" {
+				continue
+			}
+			if key == "srcset" || key == "imagesrcset" {
+				if sanitizedSrcset, ok := sanitizeSrcset(a.Val, base, s); ok {
+					a.Val = sanitizedSrcset
+				} else {
+					continue
+				}
+			}
 		}
 
 		// Resolve relative URLs and apply HTTPS domain upgrades.
 		if !tagIsStripped && isURLAttr(key, urlAttrsForTag) {
+			if s.BlockUnsafeURLSchemes && isUnsafeURLScheme(a.Val) {
+				continue
+			}
 			if abs, ok := AbsolutizeURL(a.Val, base); ok {
 				a.Val = s.HTTPSURL(abs)
 			}
@@ -468,6 +678,45 @@ func (s *Sanitizer) sanitizeElementAttrs(
 	n.Attr = filtered
 }
 
+func isSafeHTMLAttrName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeSrcset(val, base string, s *Sanitizer) (string, bool) {
+	parts := strings.Split(val, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		fields := strings.Fields(strings.TrimSpace(part))
+		if len(fields) == 0 {
+			continue
+		}
+		rawURL := fields[0]
+		if isUnsafeURLScheme(rawURL) {
+			return "", false
+		}
+		if abs, ok := AbsolutizeURL(rawURL, base); ok {
+			if isUnsafeURLScheme(abs) {
+				return "", false
+			}
+			fields[0] = s.HTTPSURL(abs)
+		}
+		out = append(out, strings.Join(fields, " "))
+	}
+	if len(out) == 0 {
+		return "", false
+	}
+	return strings.Join(out, ", "), true
+}
+
 func (s *Sanitizer) urlAttrsForTag(tag string) []string {
 	if s.ReplaceURLAttributes == nil {
 		return nil
@@ -485,12 +734,12 @@ func isURLAttr(attr string, list []string) bool {
 }
 
 func isEventHandlerAttr(key string) bool {
-	return len(key) >= 3 && key[0] == 'o' && key[1] == 'n' && ((key[2] >= 'a' && key[2] <= 'z') || (key[2] >= 'A' && key[2] <= 'Z'))
+	return len(key) >= 3 && key[0] == 'o' && key[1] == 'n'
 }
 
 func isAnyURLBearingAttr(key string) bool {
 	switch key {
-	case "href", "src", "action", "formaction", "cite", "longdesc", "poster", "data", "xlink:href", "background":
+	case "href", "src", "action", "formaction", "cite", "longdesc", "poster", "data", "xlink:href", "background", "ping", "dynsrc", "lowsrc", "icon", "manifest", "archive", "codebase":
 		return true
 	}
 	return false
@@ -546,6 +795,16 @@ func formatEncodedOpenTag(tag string, attrs []html.Attribute, constructType Cons
 	return b.String()
 }
 
+// sanitizeCommentData neutralises comment-terminator sequences (`-->`, `--!>`,
+// `<!--`) so comments retained via StripComments=false cannot break out into
+// HTML markup.
+func sanitizeCommentData(data string) string {
+	data = strings.ReplaceAll(data, "--!>", "")
+	data = strings.ReplaceAll(data, "-->", "")
+	data = strings.ReplaceAll(data, "<!--", "")
+	return data
+}
+
 // renderHTMLNode serialises a sanitised HTML DOM node matching PHP DOMDocument::saveHTML:
 // HTML void elements are rendered without trailing slash (`<img ...>`, `<source ...>`),
 // text nodes escape `&`, `<`, `>` (keeping `"` and `'` literal), and attribute values
@@ -559,7 +818,7 @@ func renderHTMLNode(buf *bytes.Buffer, n *html.Node, preserveEmptyP bool) {
 		writeEscapedHTMLText(buf, n.Data)
 	case html.CommentNode:
 		buf.WriteString("<!--")
-		buf.WriteString(n.Data)
+		buf.WriteString(sanitizeCommentData(n.Data))
 		buf.WriteString("-->")
 	case html.ElementNode:
 		tag := strings.ToLower(n.Data)

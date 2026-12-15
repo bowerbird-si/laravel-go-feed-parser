@@ -191,9 +191,8 @@ func (c Config) Validate() error {
 	if c.ItemLimit < 0 {
 		return invalidConfig("item_limit must be >= 0")
 	}
-	if c.Limits.MaxResponseBytes < 0 || c.Limits.MaxDocumentBytes < 0 || c.Limits.MaxItems < 0 ||
-		c.Limits.MaxNestingDepth < 0 || c.Limits.MaxAttributesPerElement < 0 || c.Limits.MaxTotalElements < 0 {
-		return invalidConfig("limits values must not be negative")
+	if err := c.Limits.Validate(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -289,21 +288,24 @@ func parseEnvTimeout(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+const maxEnvCacheDuration = 365 * 24 * time.Hour
+
 func parseEnvNonNegDuration(raw string) (time.Duration, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0, errors.New("isn't a non-negative number of seconds or Go duration")
 	}
 	if isAllASCIIDigits(trimmed) {
+		const maxSecs = int64(maxEnvCacheDuration / time.Second)
 		secs, err := strconv.ParseInt(trimmed, 10, 64)
-		if err != nil || secs < 0 {
-			return 0, errors.New("isn't a non-negative number of seconds")
+		if err != nil || secs < 0 || secs > maxSecs {
+			return 0, fmt.Errorf("isn't a non-negative duration up to %s", maxEnvCacheDuration)
 		}
 		return time.Duration(secs) * time.Second, nil
 	}
 	d, err := time.ParseDuration(trimmed)
-	if err != nil || d < 0 {
-		return 0, errors.New("isn't a non-negative Go duration")
+	if err != nil || d < 0 || d > maxEnvCacheDuration {
+		return 0, fmt.Errorf("isn't a non-negative duration up to %s", maxEnvCacheDuration)
 	}
 	return d, nil
 }

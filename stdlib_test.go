@@ -1,35 +1,39 @@
 package feedparser_test
 
 import (
-	"go/parser"
-	"go/token"
-	"os"
-	"path/filepath"
+	"os/exec"
 	"strings"
 	"testing"
 )
 
-// TestCoreIsFrameworkFree verifies that the root feedparser package imports
-// nothing from go.laravel.com so it remains usable without the framework.
+// TestCoreIsFrameworkFree verifies that the root feedparser package and its
+// entire transitive dependency graph contain only Go standard library packages,
+// golang.org/x/net, and golang.org/x/text (never go.laravel.com or other
+// third-party packages).
 func TestCoreIsFrameworkFree(t *testing.T) {
-	entries, err := os.ReadDir(".")
+	cmd := exec.Command("go", "list", "-f", `{{join .Deps "\n"}}`, ".")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("read dir: %v", err)
+		t.Fatalf("go list deps failed: %v\n%s", err, out)
 	}
-	fset := token.NewFileSet()
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		dep = strings.TrimSpace(dep)
+		if dep == "" {
 			continue
 		}
-		f, err := parser.ParseFile(fset, filepath.Join(".", entry.Name()), nil, parser.ImportsOnly)
-		if err != nil {
-			t.Fatalf("parse %s: %v", entry.Name(), err)
+		// Stdlib packages have no dot in the first path segment.
+		firstSeg := dep
+		if idx := strings.IndexByte(dep, '/'); idx >= 0 {
+			firstSeg = dep[:idx]
 		}
-		for _, imp := range f.Imports {
-			path := strings.Trim(imp.Path.Value, `"`)
-			if strings.HasPrefix(path, "go.laravel.com") {
-				t.Errorf("%s imports framework package %q; core must remain framework-free", entry.Name(), path)
-			}
+		if !strings.ContainsRune(firstSeg, '.') {
+			continue
 		}
+		if strings.HasPrefix(dep, "golang.org/x/net/") || dep == "golang.org/x/net" ||
+			strings.HasPrefix(dep, "golang.org/x/text/") || dep == "golang.org/x/text" ||
+			strings.HasPrefix(dep, "github.com/bowerbird-si/laravel-go-feed-parser") {
+			continue
+		}
+		t.Errorf("core package transitively depends on disallowed package %q", dep)
 	}
 }

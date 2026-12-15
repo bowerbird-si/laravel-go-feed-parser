@@ -25,11 +25,11 @@
 ### T1: SSRF and DNS rebinding (fetching, redirects, autodiscovery)
 - **Attack:** Attacker supplies `http://169.254.169.254/latest/meta-data/`, `http://127.0.0.1/`, `http://[::ffff:127.0.0.1]/`, `http://0.0.0.0/`, `http://100.64.0.1/`, `file:///etc/passwd`, a redirect from a public URL to an internal IP, an HTML `<link rel="alternate" href="http://10.0.0.1/feed">` during autodiscovery, or a DNS name that resolves to a public IP on first lookup and `127.0.0.1` on dial.
 - **Mitigation:**
-  - Reject all URL schemes except `http` and `https`.
-  - Resolve DNS once in a custom `DialContext`, unmap IPv4-mapped IPv6 addresses, reject if **any** returned IP falls into loopback, private (RFC 1918 / ULA), link-local, CGNAT (`100.64.0.0/10`), multicast, unspecified, documentation, benchmarking, NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`), or reserved ranges, and dial the validated IP directly (no second DNS lookup).
-  - Re-validate scheme, host, and resolved IPs on every redirect hop; cap hops at `MaxRedirects` (default 5).
+  - Reject all URL schemes except `http` and `https`, reject URL credentials (userinfo), and reject scoped IPv6 zone literals/addresses (`%zone`).
+  - Resolve DNS once in a custom `DialContext`, reject any zoned IPv6 address, unmap IPv4-mapped IPv6 addresses, reject if **any** returned IP falls into loopback, private (RFC 1918 / ULA), link-local, CGNAT (`100.64.0.0/10`), multicast, unspecified, documentation, benchmarking, NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), Teredo (`2001::/32`), or reserved ranges, and dial the validated IP directly while preserving the original hostname for TLS SNI and certificate verification.
+  - Re-validate scheme, host, userinfo, and resolved IPs on every redirect hop via the shared `NewSafeCheckRedirect` policy; cap hops at `MaxRedirects` (default 5).
   - Disable implicit environment proxies (`HTTP_PROXY`) on the default safe transport so proxy resolution cannot bypass IP checks.
-  - Strip `Authorization`, `Proxy-Authorization`, and `Cookie` headers on cross-origin redirects.
+  - Permanently strip `Authorization`, `Proxy-Authorization`, and `Cookie` headers on every remaining hop once any redirect crosses an origin boundary.
   - Allow private networks only when explicitly opted in via `WithAllowPrivateNetworks(true)` (intended for tests or explicitly trusted internal networks; default `false`).
 
 ### T2: XXE and Billion Laughs (XML entity expansion)
@@ -43,25 +43,25 @@
 - **Attack:** Multi-gigabyte feed, gzip bomb, 10,000-level XML/HTML nesting, element with 100,000 attributes, 1,000,000 `<item>` entries, or slow-loris HTTP stream.
 - **Mitigation:**
   - Enforce `MaxResponseBytes` (default 10 MiB) on both raw HTTP body reads and decompressed gzip/deflate streams.
-  - Enforce `MaxDocumentBytes` (default 10 MiB), `MaxNestingDepth` (default 128), `MaxAttributesPerElement` (default 256), `MaxTotalElements` (default 250,000), and `MaxItems` (default 10,000).
-  - Enforce `MaxHTMLInputBytes` (default 5 MiB), `MaxHTMLNodes` (default 100,000), and `MaxHTMLDepth` (default 128) in the HTML sanitiser and autodiscovery parser.
+  - Pre-scan XML start tags against `MaxStartTagBytes` (default 64 KiB) before attribute allocation, reject duplicate expanded attributes, and enforce `MaxDocumentBytes` (10 MiB), cumulative decoded text/XHTML budgets, `MaxNestingDepth` (128), `MaxAttributesPerElement` (256), `MaxTotalElements` (250,000), `MaxItems` (10,000), and `MaxEnclosuresPerItem` (256) with linear-time text accumulation and streaming SHA-256 enclosure deduplication.
+  - Run a streaming `html.Tokenizer` pre-flight check against `MaxHTMLNodes` (100,000), `MaxHTMLDepth` (128), and `MaxAttributesPerElement` (256) before DOM allocation, and cap `MaxHTMLInputBytes` (5 MiB), `MaxURLLength` (8,192), `MaxDiscoveryCandidates` (512), and `MaxDiscoveryBytes` (1 MiB) with O(n) dot-segment normalization.
+  - Enforce `MaxCacheEnvelopeBytes` (24 MiB) before JSON decoding in `FileCache`, `MemoryCache`, `Parser`, and `laravelfeedparser`.
   - Enforce `ConnectTimeout` (default 5s), `TLSHandshakeTimeout` (default 5s), and total request `Timeout` (default 10s).
   - Cap autodiscovery probes at `MaxCheckedFeeds` (default 10).
 
 ### T4: Cross-Site Scripting (XSS) in item HTML
 - **Attack:** Feed items embed `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`, `<form>`, `onload="..."`, `onerror="..."`, or `<a href="javascript:alert(1)">` / `<img src="data:image/svg+xml,...">`.
 - **Mitigation:**
-  - Parse HTML/XHTML using `golang.org/x/net/html` (real HTML5 parser, not regex).
-  - Remove `<script>` and `<style>` elements together with their contents, and strip all elements in SimplePie's `StripHTMLTags` list.
-  - Strip all attributes in `StripAttributes`, and by default strip all `on*` event-handler attributes (`StripAllEventHandlers = true`).
-  - Strip unsafe URI schemes (`javascript:`, `vbscript:`, `data:`, `file:`) from URL attributes after stripping leading ASCII control characters and whitespace.
+  - Parse HTML/XHTML using `golang.org/x/net/html` (real HTML5 parser, not regex) and enforce a positive passive-HTML element allowlist by default (`EnforceAllowlist = true`), dropping foreign-namespace subtrees (`<svg>`, `<math>`), dangerous elements (`<script>`, `<style>`, `<template>`, `<link>`, `<plaintext>`, `<xmp>`, `<iframe>`, `<object>`, `<embed>`, `<form>`, `<meta>`, `<base>`, etc.), and comments (`StripComments = true`, neutralising `--!>` / `-->` when retained).
+  - Route Atom MIME-form `text/html` / `application/xhtml+xml` through HTML/XHTML sanitisation and HTML-escape unknown, XML, or base64-only Atom constructs; sanitise HTTP `Link` headers through the same IRI filter as XML links.
+  - Strip all attributes in `StripAttributes`, all `on*` event-handler attributes (`StripAllEventHandlers = true`), `iframe[srcdoc]`, `formaction`, `action`, `ping`, unsafe `srcset` entries, and `javascript:`/`vbscript:`/`data:`/`file:` URLs (`BlockUnsafeURLSchemes = true`).
   - Note: If a caller overrides `StripHTMLTags` to allow `<iframe>`, SimplePie's default `AddAttributes` sets `sandbox="allow-scripts allow-same-origin"`. Applications allowing untrusted iframes should override `AddAttributes` to omit `allow-same-origin` or serve iframes from a separate origin.
 
 ### T5: Local file access and cache path traversal
 - **Attack:** Passing a local filesystem path as a feed URL (which PHP SimplePie supports), or crafting a URL/cache key with `../` sequences to write outside the cache directory.
 - **Mitigation:**
   - Feed fetching accepts only `http://` and `https://` URLs; local filesystem paths are never opened by `Fetch`. Callers wishing to parse local files read the bytes themselves and pass them to `Parse`.
-  - `FileCache` hashes cache keys with SHA-256 (or validates custom `NameFilter` output to strictly `[a-zA-Z0-9._-]` with no path separators or `..`), writes atomically via a temporary file in the cache directory with mode `0600`, and renames into place.
+  - `FileCache` hashes cache keys with SHA-256, writes atomically via a temporary file in the cache directory with mode `0600`, renames into place, opens entries with `openat(O_NOFOLLOW|O_NONBLOCK)` plus a regular-file `Stat` check (refusing symlinks and FIFOs), and bounds reads before JSON decoding. Cached feed envelopes strip credentials and persist only `Content-Type`, `Content-Language`, `ETag`, `Last-Modified`, and `Link` headers.
 
 ## Fuzzing
 

@@ -141,7 +141,7 @@ feed, err := p.ParseBytes([]byte(raw), "https://example.com/feed.xml")
 ```
 
 **How it works and pitfalls:**
-- Custom date callbacks run only when built-in W3C-DTF, RFC 2822, RFC 850, and asctime parsers do not match.
+- Custom date callbacks run before the built-in W3C-DTF, RFC 2822, RFC 850, and asctime parsers, so you can handle publisher-specific formats first.
 - `Sanitizer.HTTPSDomains` matches hostnames case-insensitively and preserves paths, query strings, and fragments.
 
 ## Recipe 5: Cache feeds on disk with conditional 304 and stale fallback

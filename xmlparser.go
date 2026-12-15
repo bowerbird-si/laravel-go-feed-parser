@@ -1,4 +1,5 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
@@ -77,6 +78,11 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 		}
 	}
 
+	// Pre-flight start-tag byte length cap BEFORE encoding/xml allocates large attribute slices.
+	if err := preScanXMLStartTagBounds(data, limits.MaxStartTagBytes); err != nil {
+		return nil, err
+	}
+
 	// Guard against entity declarations anywhere outside CDATA/comments in prolog.
 	// sanitizeDoctypeProlog already rejects <!ENTITY in DOCTYPE; check once more in case of malformed prolog.
 
@@ -98,12 +104,19 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 		xmlBase         string
 		xmlBaseExplicit bool
 		xmlLang         string
+		dataBuf         strings.Builder
+		hasData         bool
 	}
 
 	stack := []frame{{elem: root}}
 	xhtmlDepth := -1
 	totalElements := 0
 	itemCount := 0
+	decodedBytes := 0
+	maxDecodedBytes := limits.MaxDocumentBytes * 2
+	if maxDecodedBytes < limits.MaxDocumentBytes {
+		maxDecodedBytes = limits.MaxDocumentBytes
+	}
 	var xhtmlBuf strings.Builder
 
 	for {
@@ -163,6 +176,7 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			local := t.Name.Local
 
 			// Skip xmlns declarations (Go's encoding/xml emits them as Attr with Space=="xmlns" or Local=="xmlns").
+			// Reject duplicate expanded attribute names to prevent amplification and match XML 1.0 well-formedness.
 			attribs := make(map[string]map[string]string)
 			for _, a := range t.Attr {
 				if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
@@ -172,10 +186,25 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 				if attribs[ans] == nil {
 					attribs[ans] = make(map[string]string)
 				}
+				if _, dup := attribs[ans][a.Name.Local]; dup {
+					return nil, &Error{
+						Kind:    ErrInvalidXML,
+						Op:      "parse",
+						Message: fmt.Sprintf("duplicate attribute %q on element <%s>", a.Name.Local, local),
+					}
+				}
+				decodedBytes += len(a.Name.Local) + len(a.Value)
+				if decodedBytes > maxDecodedBytes {
+					return nil, &Error{
+						Kind:    ErrLimitExceeded,
+						Op:      "parse",
+						Message: fmt.Sprintf("decoded XML content exceeds budget of %d bytes", maxDecodedBytes),
+					}
+				}
 				attribs[ans][a.Name.Local] = a.Value
 			}
 
-			parent := stack[len(stack)-1]
+			parent := &stack[len(stack)-1]
 			xmlBase := parent.xmlBase
 			xmlBaseExplicit := parent.xmlBaseExplicit
 			if baseAttr, ok := attribs[NamespaceXML]["base"]; ok {
@@ -192,23 +221,36 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			if xhtmlDepth >= 0 {
 				xhtmlDepth++
 				if ns == NamespaceXHTML {
+					startLen := xhtmlBuf.Len()
 					xhtmlBuf.WriteByte('<')
 					xhtmlBuf.WriteString(local)
-					if unns, ok := attribs[""]; ok {
-						// Deterministic ordering by iterating t.Attr in document order.
-						for _, a := range t.Attr {
-							if a.Name.Space == "" && a.Name.Local != "xmlns" {
-								if val, exists := unns[a.Name.Local]; exists {
-									xhtmlBuf.WriteByte(' ')
-									xhtmlBuf.WriteString(a.Name.Local)
-									xhtmlBuf.WriteString(`="`)
-									xhtmlBuf.WriteString(escapeCompat(val))
-									xhtmlBuf.WriteByte('"')
+					// Iterate t.Attr in document order using each accepted attribute's own value directly.
+					for _, a := range t.Attr {
+						if a.Name.Space == "" && a.Name.Local != "xmlns" {
+							escaped := escapeCompat(a.Value)
+							if xhtmlBuf.Len()+len(a.Name.Local)+len(escaped)+4 > limits.MaxHTMLInputBytes {
+								return nil, &Error{
+									Kind:    ErrLimitExceeded,
+									Op:      "parse",
+									Message: fmt.Sprintf("XHTML construct size exceeds limit of %d bytes", limits.MaxHTMLInputBytes),
 								}
 							}
+							xhtmlBuf.WriteByte(' ')
+							xhtmlBuf.WriteString(a.Name.Local)
+							xhtmlBuf.WriteString(`="`)
+							xhtmlBuf.WriteString(escaped)
+							xhtmlBuf.WriteByte('"')
 						}
 					}
 					xhtmlBuf.WriteByte('>')
+					decodedBytes += xhtmlBuf.Len() - startLen
+					if xhtmlBuf.Len() > limits.MaxHTMLInputBytes || decodedBytes > maxDecodedBytes {
+						return nil, &Error{
+							Kind:    ErrLimitExceeded,
+							Op:      "parse",
+							Message: fmt.Sprintf("XHTML construct size exceeds limit of %d bytes", limits.MaxHTMLInputBytes),
+						}
+					}
 				}
 				stack = append(stack, frame{
 					elem:            parent.elem,
@@ -267,32 +309,67 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			}
 			text := string(t)
 			if xhtmlDepth >= 0 {
-				xhtmlBuf.WriteString(html.EscapeString(text))
+				escaped := html.EscapeString(text)
+				if xhtmlBuf.Len()+len(escaped) > limits.MaxHTMLInputBytes || decodedBytes+len(escaped) > maxDecodedBytes {
+					return nil, &Error{
+						Kind:    ErrLimitExceeded,
+						Op:      "parse",
+						Message: fmt.Sprintf("XHTML construct size exceeds limit of %d bytes", limits.MaxHTMLInputBytes),
+					}
+				}
+				xhtmlBuf.WriteString(escaped)
+				decodedBytes += len(escaped)
 			} else {
-				// Match XML_OPTION_SKIP_WHITE when element has only whitespace and no data yet?
-				// SimplePie preserves non-empty text and concatenates character data.
-				cur := stack[len(stack)-1].elem
-				if cur.Data == "" && isXMLOnlyWhitespace(text) {
+				top := &stack[len(stack)-1]
+				if !top.hasData && top.elem.Data == "" && isXMLOnlyWhitespace(text) {
 					continue
 				}
-				cur.Data += text
+				if decodedBytes+len(text) > maxDecodedBytes {
+					return nil, &Error{
+						Kind:    ErrLimitExceeded,
+						Op:      "parse",
+						Message: fmt.Sprintf("decoded XML content exceeds budget of %d bytes", maxDecodedBytes),
+					}
+				}
+				top.dataBuf.WriteString(text)
+				top.hasData = true
+				decodedBytes += len(text)
 			}
 
 		case xml.EndElement:
 			if len(stack) <= 1 {
 				continue
 			}
-			top := stack[len(stack)-1]
+			top := &stack[len(stack)-1]
 			if xhtmlDepth >= 0 {
 				xhtmlDepth--
 				if top.ns == NamespaceXHTML && !isHTMLVoidTag(top.local) {
+					closeTagLen := len(top.local) + 3
+					if xhtmlBuf.Len()+closeTagLen > limits.MaxHTMLInputBytes {
+						return nil, &Error{
+							Kind:    ErrLimitExceeded,
+							Op:      "parse",
+							Message: fmt.Sprintf("XHTML construct size exceeds limit of %d bytes", limits.MaxHTMLInputBytes),
+						}
+					}
 					xhtmlBuf.WriteString("</")
 					xhtmlBuf.WriteString(top.local)
 					xhtmlBuf.WriteByte('>')
 				}
 				if xhtmlDepth == -1 {
-					top.elem.Data += xhtmlBuf.String()
+					if top.hasData {
+						top.dataBuf.WriteString(xhtmlBuf.String())
+						top.elem.Data = top.dataBuf.String()
+					} else {
+						top.elem.Data = xhtmlBuf.String()
+					}
 					xhtmlBuf.Reset()
+				}
+			} else if top.hasData {
+				if top.elem.Data == "" {
+					top.elem.Data = top.dataBuf.String()
+				} else {
+					top.elem.Data += top.dataBuf.String()
 				}
 			}
 			stack = stack[:len(stack)-1]
@@ -300,6 +377,73 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 	}
 
 	return root, nil
+}
+
+// preScanXMLStartTagBounds verifies that no XML start tag exceeds maxTagBytes
+// before encoding/xml parses and allocates attribute slices.
+func preScanXMLStartTagBounds(data []byte, maxTagBytes int) error {
+	if maxTagBytes <= 0 {
+		return nil
+	}
+	n := len(data)
+	for i := 0; i < n; i++ {
+		if data[i] != '<' {
+			continue
+		}
+		// Skip CDATA sections, comments, processing instructions, and declarations.
+		if bytes.HasPrefix(data[i:], []byte("<![CDATA[")) {
+			end := bytes.Index(data[i+9:], []byte("]]>"))
+			if end < 0 {
+				return nil
+			}
+			i += 9 + end + 2
+			continue
+		}
+		if bytes.HasPrefix(data[i:], []byte("<!--")) {
+			end := bytes.Index(data[i+4:], []byte("-->"))
+			if end < 0 {
+				return nil
+			}
+			i += 4 + end + 2
+			continue
+		}
+		if i+1 < n && (data[i+1] == '?' || data[i+1] == '!' || data[i+1] == '/') {
+			continue
+		}
+		// Scan to matching '>' outside attribute quotes.
+		var quote byte
+		limit := i + maxTagBytes
+		if limit > n {
+			limit = n
+		}
+		closed := false
+		for j := i + 1; j < limit; j++ {
+			b := data[j]
+			if quote != 0 {
+				if b == quote {
+					quote = 0
+				}
+				continue
+			}
+			if b == '"' || b == '\'' {
+				quote = b
+				continue
+			}
+			if b == '>' {
+				i = j
+				closed = true
+				break
+			}
+		}
+		if !closed && limit < n {
+			return &Error{
+				Kind:    ErrLimitExceeded,
+				Op:      "parse",
+				Message: fmt.Sprintf("XML start tag exceeds limit of %d bytes", maxTagBytes),
+			}
+		}
+	}
+	return nil
 }
 
 func stripBOM(data []byte) []byte {

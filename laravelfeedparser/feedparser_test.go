@@ -170,6 +170,15 @@ func TestNamedCacheStoreAndFetchAllAndParse(t *testing.T) {
 					if err != nil || parsed.Title() != "Laravel Feed Parser Test" {
 						return web.Text("parse failed").WithStatus(http.StatusInternalServerError)
 					}
+					expectedKey := "custom:" + feedparser.DefaultCacheNameFilter("https://example.com/a.xml")
+					inFeeds, err := cache.Use("feeds").Has(r, expectedKey)
+					if err != nil || !inFeeds {
+						return web.Text("missing in named store").WithStatus(http.StatusInternalServerError)
+					}
+					inDefault, err := cache.Has(r, expectedKey)
+					if err != nil || inDefault {
+						return web.Text("unexpectedly in default store").WithStatus(http.StatusInternalServerError)
+					}
 					return web.Text("ok")
 				})
 			},
@@ -233,9 +242,11 @@ func TestSSRFRedirectBoundsAndGzipBombThroughLaravelHTTPClient(t *testing.T) {
 		Respond("https://example.com/hop3", httpclienttest.Status(http.StatusFound).WithHeader("Location", "https://example.com/hop4")).
 		Respond("https://example.com/bomb", httpclienttest.Status(http.StatusOK).WithHeader("Content-Encoding", "gzip").WithBody(gzBuf.Bytes()))
 
-	// Direct private IP, localhost, and non-HTTP scheme blocked.
+	// Direct private IP, localhost, zoned IPv6, userinfo, and non-HTTP scheme blocked.
 	client.Get("/fetch?url=http://127.0.0.1/feed.xml").AssertStatus(http.StatusForbidden)
 	client.Get("/fetch?url=http://localhost/feed.xml").AssertStatus(http.StatusForbidden)
+	client.Get("/fetch?url=http://%5B2002:7f00:1::%2525lo%5D/feed.xml").AssertStatus(http.StatusForbidden)
+	client.Get("/fetch?url=https://user:pass@example.com/feed.xml").AssertStatus(http.StatusForbidden)
 	client.Get("/fetch?url=file:///etc/passwd").AssertStatus(http.StatusForbidden)
 
 	// Redirect to cloud metadata blocked.
@@ -368,5 +379,95 @@ func TestEnvConfigAndFailClosedValidation(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected laravel.New to fail on malformed FEED_PARSER_TIMEOUT")
+	}
+
+	// Overflowing integer cache duration fails startup closed.
+	_, err = laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{
+			"APP_KEY":                    "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"FEED_PARSER_CACHE_DURATION": "999999999999999999",
+		}),
+		Packages: []laravel.Package{
+			laravelfeedparser.New(),
+		},
+	})
+	if err == nil {
+		t.Fatal("expected laravel.New to fail on overflowing FEED_PARSER_CACHE_DURATION")
+	}
+}
+
+func TestParserOptionsPropagateLimitsToLaravelHTTPTransport(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(testRSS))
+	}))
+	defer srv.Close()
+
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{
+			laravelfeedparser.New(func(cfg *laravelfeedparser.Config) {
+				cfg.AllowPrivateNetworks = true
+				cfg.CacheEnabled = false
+				cfg.ParserOptions = []feedparser.Option{
+					feedparser.WithLimits(feedparser.Limits{MaxResponseBytes: 64}),
+				}
+			}),
+		},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/go", func(r *web.Request) *web.Response {
+					_, err := laravelfeedparser.Fetch(r, srv.URL+"/feed.xml")
+					if errors.Is(err, feedparser.ErrLimitExceeded) {
+						return web.Text("limit-exceeded").WithStatus(http.StatusRequestEntityTooLarge)
+					}
+					return web.Text("unexpected").WithStatus(http.StatusInternalServerError)
+				})
+			},
+		},
+	})
+
+	client.Get("/go").AssertStatus(http.StatusRequestEntityTooLarge)
+}
+
+func TestLaravelMultiHopRedirectScrubsCredentials(t *testing.T) {
+	t.Parallel()
+
+	var hop2Auth, hop3Auth string
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{
+			laravelfeedparser.New(func(cfg *laravelfeedparser.Config) {
+				cfg.CacheEnabled = false
+			}),
+		},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/go", func(r *web.Request) *web.Response {
+					p := laravelfeedparser.From(r)
+					// Fetch via the parser's underlying HTTPClient by testing redirect through Fetch.
+					if _, err := p.Fetch(r, "https://origin-a.example/start"); err != nil {
+						return web.Text(err.Error()).WithStatus(http.StatusBadGateway)
+					}
+					return web.Text("ok")
+				})
+			},
+		},
+	})
+
+	httpclienttest.New(client).PreventStrayRequests().
+		Respond("https://origin-a.example/start", httpclienttest.Status(http.StatusFound).WithHeader("Location", "https://origin-b.example/hop2")).
+		Respond("https://origin-b.example/hop2", httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+			hop2Auth = req.Header.Get("Authorization")
+			return httpclienttest.Status(http.StatusFound).WithHeader("Location", "https://origin-b.example/hop3")
+		})).
+		Respond("https://origin-b.example/hop3", httpclienttest.AnswerFunc(func(req *httpclienttest.Request) httpclienttest.Answer {
+			hop3Auth = req.Header.Get("Authorization")
+			return httpclienttest.Text(testRSS).WithHeader("Content-Type", "application/rss+xml")
+		}))
+
+	client.Get("/go").AssertOK().AssertSee("ok")
+	if hop2Auth != "" || hop3Auth != "" {
+		t.Errorf("credentials leaked across redirects: hop2=%q hop3=%q", hop2Auth, hop3Auth)
 	}
 }

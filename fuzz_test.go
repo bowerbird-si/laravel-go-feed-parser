@@ -53,9 +53,12 @@ func FuzzSanitizeHTML(f *testing.F) {
 	san.Limits.MaxHTMLDepth = 32
 
 	f.Fuzz(func(t *testing.T, input, base string) {
-		_ = san.Sanitize(input, feedparser.ConstructHTML, base)
-		_ = san.Sanitize(input, feedparser.ConstructMaybeHTML, base)
-		_ = san.Sanitize(input, feedparser.ConstructXHTML, base)
+		outHTML := san.Sanitize(input, feedparser.ConstructHTML, base)
+		assertReparsedHTMLSafe(t, outHTML)
+		outMaybe := san.Sanitize(input, feedparser.ConstructMaybeHTML, base)
+		assertReparsedHTMLSafe(t, outMaybe)
+		outXHTML := san.Sanitize(input, feedparser.ConstructXHTML, base)
+		assertReparsedHTMLSafe(t, outXHTML)
 		_ = san.Sanitize(input, feedparser.ConstructText, base)
 	})
 }

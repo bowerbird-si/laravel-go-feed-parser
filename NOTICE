@@ -1,15 +1,20 @@
 laravel-go-feed-parser
-Copyright (c) 2026 Bowerbird SI. MIT License (see LICENSE).
+Copyright (c) 2026 Bowerbird SI
+Licensed under the MIT License (see LICENSE).
 
-This software reproduces the behaviour of, and includes code translated from, the following project.
-That code remains under the project's licence, whose notice follows.
+This package includes code ported from simplepie/simplepie 1.9.0
+(https://github.com/simplepie/simplepie, commit 76cccb1b2c5dcaf44f304c925ab30c0f48643992),
+licensed under the BSD-3-Clause License (see also LICENSES/BSD-3-Clause.txt).
 
---------------------------------------------------------------------------------
-simplepie/simplepie 1.9.0
-https://github.com/simplepie/simplepie
-Licence: BSD-3-Clause (see LICENSES/BSD-3-Clause.txt)
+Upstream copyright notices retained from simplepie/simplepie 1.9.0:
+- Copyright (c) 2004-2023, Ryan Parman, Sam Sneddon, and Ryan McCue.
+- Copyright (c) 2008, Steve Minutillo (IRI parsing and resolution).
 
-Copyright (c) 2004-2023, Ryan Parman and Sam Sneddon.
+---
+
+simplepie/simplepie (BSD-3-Clause)
+
+Copyright (c) 2004-2023, Ryan Parman, Sam Sneddon, and Ryan McCue.
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
 

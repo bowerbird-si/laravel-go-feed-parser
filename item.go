@@ -1,11 +1,12 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -728,13 +729,19 @@ func (it *Item) Enclosures() []Enclosure {
 			enc.Captions = captionsParent
 		}
 
-		var cats []Category
-		cats = append(cats, it.extractMediaCategories(content.Children(NamespaceMediaRSS, "category"))...)
+		localCats := it.extractMediaCategories(content.Children(NamespaceMediaRSS, "category"))
 		if group != nil {
-			cats = append(cats, it.extractMediaCategories(group.Children(NamespaceMediaRSS, "category"))...)
+			localCats = append(localCats, it.extractMediaCategories(group.Children(NamespaceMediaRSS, "category"))...)
 		}
-		cats = append(cats, categoriesParent...)
-		enc.Categories = uniqueCategories(cats)
+		if len(localCats) == 0 {
+			// Share immutable parent categories slice without copying per enclosure.
+			enc.Categories = categoriesParent
+		} else {
+			cats := make([]Category, 0, len(localCats)+len(categoriesParent))
+			cats = append(cats, localCats...)
+			cats = append(cats, categoriesParent...)
+			enc.Categories = uniqueCategories(cats)
+		}
 
 		if cp := it.extractMediaCopyright(content.Children(NamespaceMediaRSS, "copyright")); cp != nil {
 			enc.Copyright = cp
@@ -819,11 +826,21 @@ func (it *Item) Enclosures() []Enclosure {
 		return newEnclosure(enc)
 	}
 
+	maxEnc := DefaultLimits().MaxEnclosuresPerItem
+	if it.feed != nil && it.feed.maxEnclosures > 0 {
+		maxEnc = it.feed.maxEnclosures
+	}
 	var list []Enclosure
 
 	// 1. media:group -> media:content
 	for _, group := range it.ItemTags(NamespaceMediaRSS, "group") {
+		if len(list) >= maxEnc {
+			break
+		}
 		for _, content := range group.Children(NamespaceMediaRSS, "content") {
+			if len(list) >= maxEnc {
+				break
+			}
 			if _, ok := content.Attr("", "url"); ok {
 				list = append(list, buildMediaContent(content, group))
 			}
@@ -832,6 +849,9 @@ func (it *Item) Enclosures() []Enclosure {
 
 	// 2. Standalone media:content
 	for _, content := range it.ItemTags(NamespaceMediaRSS, "content") {
+		if len(list) >= maxEnc {
+			break
+		}
 		_, hasURL := content.Attr("", "url")
 		hasPlayer := len(content.Children(NamespaceMediaRSS, "player")) > 0
 		if hasURL || hasPlayer {
@@ -841,6 +861,9 @@ func (it *Item) Enclosures() []Enclosure {
 
 	// 3. Atom 1.0 <link rel="enclosure">
 	for _, link := range it.ItemTags(NamespaceAtom10, "link") {
+		if len(list) >= maxEnc {
+			break
+		}
 		href, hasHref := link.Attr("", "href")
 		rel, _ := link.Attr("", "rel")
 		if hasHref && rel == "enclosure" {
@@ -876,6 +899,9 @@ func (it *Item) Enclosures() []Enclosure {
 
 	// 4. Atom 0.3 <link rel="enclosure">
 	for _, link := range it.ItemTags(NamespaceAtom03, "link") {
+		if len(list) >= maxEnc {
+			break
+		}
 		href, hasHref := link.Attr("", "href")
 		rel, _ := link.Attr("", "rel")
 		if hasHref && rel == "enclosure" {
@@ -908,6 +934,9 @@ func (it *Item) Enclosures() []Enclosure {
 
 	// 5. RSS 2.0 <enclosure>
 	for _, e := range it.ItemTags(NamespaceRSS20, "enclosure") {
+		if len(list) >= maxEnc {
+			break
+		}
 		u, hasURL := e.Attr("", "url")
 		if !hasURL {
 			continue
@@ -1233,11 +1262,10 @@ func uniqueEnclosures(in []Enclosure) []Enclosure {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
+	seen := make(map[[32]byte]struct{}, len(in))
 	out := make([]Enclosure, 0, len(in))
 	for _, e := range in {
-		b, _ := json.Marshal(e)
-		key := string(b)
+		key := enclosureDigest(e)
 		if _, dup := seen[key]; dup {
 			continue
 		}
@@ -1245,4 +1273,100 @@ func uniqueEnclosures(in []Enclosure) []Enclosure {
 		out = append(out, e)
 	}
 	return out
+}
+
+func enclosureDigest(e Enclosure) [32]byte {
+	h := sha256.New()
+	writeStr := func(s string) {
+		var lenBuf [8]byte
+		n := len(s)
+		for i := 0; i < 8; i++ {
+			lenBuf[i] = byte(n >> (i * 8))
+		}
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeIntPtr := func(p *int) {
+		if p == nil {
+			_, _ = h.Write([]byte{0})
+			return
+		}
+		_, _ = h.Write([]byte{1})
+		writeStr(strconv.Itoa(*p))
+	}
+	writeInt64Ptr := func(p *int64) {
+		if p == nil {
+			_, _ = h.Write([]byte{0})
+			return
+		}
+		_, _ = h.Write([]byte{1})
+		writeStr(strconv.FormatInt(*p, 10))
+	}
+	writeStr(e.Link)
+	writeStr(e.Type)
+	writeInt64Ptr(e.Length)
+	writeStr(e.Bitrate)
+	writeIntPtr(e.Channels)
+	writeStr(e.Description)
+	writeIntPtr(e.Duration)
+	writeStr(e.Expression)
+	writeStr(e.Framerate)
+	writeStr(e.Handler)
+	writeStr(e.Height)
+	writeStr(e.Language)
+	writeStr(e.Medium)
+	writeStr(e.Player)
+	writeStr(e.SamplingRate)
+	writeStr(e.Title)
+	writeStr(e.Width)
+	if e.Copyright != nil {
+		writeStr(e.Copyright.URL)
+		writeStr(e.Copyright.Attribution)
+	}
+	writeStr(strconv.Itoa(len(e.Captions)))
+	for _, c := range e.Captions {
+		writeStr(c.Type)
+		writeStr(c.Language)
+		writeStr(c.StartTime)
+		writeStr(c.EndTime)
+		writeStr(c.Text)
+	}
+	writeStr(strconv.Itoa(len(e.Categories)))
+	for _, c := range e.Categories {
+		writeStr(c.Term)
+		writeStr(c.Scheme)
+		writeStr(c.Label)
+	}
+	writeStr(strconv.Itoa(len(e.Credits)))
+	for _, c := range e.Credits {
+		writeStr(c.Role)
+		writeStr(c.Scheme)
+		writeStr(c.Name)
+	}
+	writeStr(strconv.Itoa(len(e.Hashes)))
+	for _, s := range e.Hashes {
+		writeStr(s)
+	}
+	writeStr(strconv.Itoa(len(e.Keywords)))
+	for _, s := range e.Keywords {
+		writeStr(s)
+	}
+	writeStr(strconv.Itoa(len(e.Ratings)))
+	for _, r := range e.Ratings {
+		writeStr(r.Scheme)
+		writeStr(r.Value)
+	}
+	writeStr(strconv.Itoa(len(e.Restrictions)))
+	for _, r := range e.Restrictions {
+		writeStr(r.Relationship)
+		writeStr(r.Type)
+		writeStr(r.Value)
+	}
+	writeStr(strconv.Itoa(len(e.Thumbnails)))
+	for _, s := range e.Thumbnails {
+		writeStr(s)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }

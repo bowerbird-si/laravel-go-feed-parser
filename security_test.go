@@ -338,11 +338,6 @@ func TestSecurityHTMLSanitizerXSSHardening(t *testing.T) {
 			in:        `<a href="  j&#x09;avascript:alert(1)">click</a><a href="vbscript:msgbox(1)">vb</a><img src="data:image/svg+xml,<svg onload=alert(1)>">`,
 			forbidden: []string{"javascript:", "vbscript:", "data:"},
 		},
-		{
-			name:      "iframe-srcdoc-stripped-when-iframe-allowed",
-			in:        `<p>safe</p><script>alert(1)</script>`,
-			forbidden: []string{"<script", "alert(1)"},
-		},
 	}
 
 	for _, tc := range cases {
@@ -356,6 +351,23 @@ func TestSecurityHTMLSanitizerXSSHardening(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("iframe-srcdoc-stripped-when-iframe-allowed", func(t *testing.T) {
+		iframeSan := feedparser.NewSanitizer()
+		iframeSan.StripHTMLTags = []string{"script", "style"}
+		got := iframeSan.Sanitize(
+			`<iframe src="https://example.com/embed" srcdoc="<script>alert(1)</script>"></iframe>`,
+			feedparser.ConstructHTML,
+			"https://example.com/",
+		)
+		lower := strings.ToLower(got)
+		if strings.Contains(lower, "srcdoc") || strings.Contains(lower, "alert(1)") {
+			t.Errorf("iframe srcdoc not stripped: %s", got)
+		}
+		if !strings.Contains(lower, `src="https://example.com/embed"`) || !strings.Contains(lower, `sandbox=`) {
+			t.Errorf("expected sandboxed iframe src to survive, got: %s", got)
+		}
+	})
 }
 
 func TestSecurityFileCacheNoPathTraversal(t *testing.T) {

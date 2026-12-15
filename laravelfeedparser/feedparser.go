@@ -72,36 +72,21 @@ func newService(cfg Config) (*service, error) {
 	}
 
 	limits := cfg.Limits
-	if limits.MaxRedirects == 0 && cfg.MaxRedirects > 0 {
+	// Config.MaxRedirects and Config.MaxCheckedFeeds take precedence when
+	// explicitly set; Limits fields fill any defaults.
+	if cfg.MaxRedirects >= 0 {
 		limits.MaxRedirects = cfg.MaxRedirects
 	}
-	if limits.MaxCheckedFeeds == 0 && cfg.MaxCheckedFeeds > 0 {
+	if cfg.MaxCheckedFeeds >= 0 {
 		limits.MaxCheckedFeeds = cfg.MaxCheckedFeeds
 	}
 
-	fetchOpts := feedparser.FetchOptions{
-		Timeout:              cfg.Timeout,
-		ConnectTimeout:       cfg.ConnectTimeout,
-		TLSHandshakeTimeout:  cfg.TLSHandshakeTimeout,
-		MaxRedirects:         cfg.MaxRedirects,
-		MaxResponseBytes:     limits.MaxResponseBytes,
-		UserAgent:            cfg.UserAgent,
-		AllowPrivateNetworks: cfg.AllowPrivateNetworks,
-		Resolver:             cfg.HostResolver,
-	}
-
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = newLaravelHTTPClient(fetchOpts)
-	}
-
-	opts := []feedparser.Option{
+	baseOpts := []feedparser.Option{
 		feedparser.WithLimits(limits),
 		feedparser.WithTimeout(cfg.Timeout),
 		feedparser.WithConnectTimeout(cfg.ConnectTimeout),
 		feedparser.WithUserAgent(cfg.UserAgent),
 		feedparser.WithAllowPrivateNetworks(cfg.AllowPrivateNetworks),
-		feedparser.WithHTTPClient(httpClient),
 		feedparser.WithCacheDuration(cfg.CacheDuration),
 		feedparser.WithAutodiscoveryCacheDuration(cfg.AutodiscoveryCacheDuration),
 		feedparser.WithForceCacheFallback(cfg.ForceCacheFallback),
@@ -114,21 +99,43 @@ func newService(cfg Config) (*service, error) {
 		feedparser.WithOutputEncoding(cfg.OutputEncoding),
 	}
 	if cfg.HostResolver != nil {
-		opts = append(opts, feedparser.WithHostResolver(cfg.HostResolver))
+		baseOpts = append(baseOpts, feedparser.WithHostResolver(cfg.HostResolver))
 	}
+	if cfg.Clock != nil {
+		baseOpts = append(baseOpts, feedparser.WithClock(cfg.Clock))
+	}
+	baseOpts = append(baseOpts, cfg.ParserOptions...)
+
+	// Resolve effective Limits and FetchOptions once (including any overrides in
+	// cfg.ParserOptions) so the Laravel HTTP transport, cache, and core parser
+	// always enforce identical bounds.
+	probe, err := feedparser.New(baseOpts...)
+	if err != nil {
+		return nil, err
+	}
+	effectiveLimits := probe.Limits()
+	effectiveFetch := probe.FetchOptions()
+	effectiveFetch.TLSHandshakeTimeout = cfg.TLSHandshakeTimeout
+	if cfg.MaxRedirects == 0 && cfg.Limits.MaxRedirects == 0 && len(cfg.ParserOptions) == 0 {
+		effectiveFetch.MaxRedirects = 0
+	}
+
+	finalOpts := slices.Clone(baseOpts)
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = newLaravelHTTPClient(effectiveFetch)
+	}
+	finalOpts = append(finalOpts, feedparser.WithHTTPClient(httpClient))
+
 	if cfg.CacheEnabled {
 		c := cfg.Cache
 		if c == nil {
-			c = newLaravelCache(cfg.CacheStore, cfg.CachePrefix)
+			c = newLaravelCache(cfg.CacheStore, cfg.CachePrefix, effectiveLimits.MaxCacheEnvelopeBytes)
 		}
-		opts = append(opts, feedparser.WithCache(c))
+		finalOpts = append(finalOpts, feedparser.WithCache(c))
 	}
-	if cfg.Clock != nil {
-		opts = append(opts, feedparser.WithClock(cfg.Clock))
-	}
-	opts = append(opts, cfg.ParserOptions...)
 
-	parser, err := feedparser.New(opts...)
+	parser, err := feedparser.New(finalOpts...)
 	if err != nil {
 		return nil, err
 	}

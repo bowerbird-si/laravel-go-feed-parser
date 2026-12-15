@@ -1,4 +1,5 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
@@ -7,7 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -53,10 +56,11 @@ const cacheEnvelopeVersion = 1
 
 // MemoryCache is a concurrency-safe, bounded, in-memory [Cache] implementation.
 type MemoryCache struct {
-	mu         sync.RWMutex
-	entries    map[string]memEntry
-	maxEntries int
-	clock      func() time.Time
+	mu            sync.RWMutex
+	entries       map[string]memEntry
+	maxEntries    int
+	maxEntryBytes int64
+	clock         func() time.Time
 }
 
 type memEntry struct {
@@ -64,62 +68,86 @@ type memEntry struct {
 	expiresAt time.Time
 }
 
-// NewMemoryCache returns a [*MemoryCache]. If maxEntries <= 0, it defaults to 1024.
+// NewMemoryCache creates an in-memory [Cache] capped at maxEntries (default 256).
 func NewMemoryCache(maxEntries int) *MemoryCache {
 	if maxEntries <= 0 {
-		maxEntries = 1024
+		maxEntries = 256
 	}
 	return &MemoryCache{
-		entries:    make(map[string]memEntry),
-		maxEntries: maxEntries,
-		clock:      time.Now,
+		entries:       make(map[string]memEntry),
+		maxEntries:    maxEntries,
+		maxEntryBytes: DefaultLimits().MaxCacheEnvelopeBytes,
+		clock:         time.Now,
 	}
 }
 
-// Get returns the cached bytes for key if present and unexpired.
+// Get retrieves key if present and unexpired.
 func (c *MemoryCache) Get(_ context.Context, key string) ([]byte, bool, error) {
 	c.mu.RLock()
-	entry, ok := c.entries[key]
+	e, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok {
 		return nil, false, nil
 	}
-	if !entry.expiresAt.IsZero() && c.clock().After(entry.expiresAt) {
+	if !e.expiresAt.IsZero() && c.clock().After(e.expiresAt) {
 		c.mu.Lock()
 		delete(c.entries, key)
 		c.mu.Unlock()
 		return nil, false, nil
 	}
-	cp := make([]byte, len(entry.data))
-	copy(cp, entry.data)
+	cp := make([]byte, len(e.data))
+	copy(cp, e.data)
 	return cp, true, nil
 }
 
-// Set stores data under key for ttl. When at capacity, expired entries are
-// evicted first, then an arbitrary existing entry is evicted.
+// Set stores data under key for ttl. Entries exceeding the maximum envelope
+// size are rejected with [ErrLimitExceeded].
 func (c *MemoryCache) Set(_ context.Context, key string, data []byte, ttl time.Duration) error {
+	maxBytes := c.maxEntryBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultLimits().MaxCacheEnvelopeBytes
+	}
+	if int64(len(data)) > maxBytes {
+		return &Error{
+			Kind:    ErrLimitExceeded,
+			Op:      "cache-set",
+			Message: fmt.Sprintf("cache entry size %d exceeds maximum %d bytes", len(data), maxBytes),
+		}
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
 	now := c.clock()
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntries {
-		for k, v := range c.entries {
-			if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
+	if len(c.entries) >= c.maxEntries {
+		// Evict expired entries first.
+		for k, e := range c.entries {
+			if !e.expiresAt.IsZero() && now.After(e.expiresAt) {
 				delete(c.entries, k)
 			}
 		}
+		// If still full, evict oldest expiring entry.
 		if len(c.entries) >= c.maxEntries {
-			for k := range c.entries {
-				delete(c.entries, k)
-				break
+			var victim string
+			var oldest time.Time
+			for k, e := range c.entries {
+				if victim == "" || e.expiresAt.Before(oldest) {
+					victim = k
+					oldest = e.expiresAt
+				}
+			}
+			if victim != "" {
+				delete(c.entries, victim)
 			}
 		}
 	}
+
+	cp := make([]byte, len(data))
+	copy(cp, data)
 	var exp time.Time
 	if ttl > 0 {
 		exp = now.Add(ttl)
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
 	c.entries[key] = memEntry{data: cp, expiresAt: exp}
 	return nil
 }
@@ -132,14 +160,16 @@ func (c *MemoryCache) Delete(_ context.Context, key string) error {
 	return nil
 }
 
-// FileCache stores feed cache entries as atomic mode-0600 files inside a
-// dedicated directory. Cache filenames are SHA-256 hashed to prevent path
-// traversal.
+// FileCache persists feed cache entries as SHA-256-keyed JSON files inside a
+// dedicated cache directory using atomic writes, mode 0600 permissions,
+// non-blocking regular-file opens (refusing symlinks and special files), and
+// bounded reads.
 //
 // PHP equivalent: SimplePie\Cache\File.
 type FileCache struct {
-	dir   string
-	clock func() time.Time
+	dir           string
+	maxEntryBytes int64
+	clock         func() time.Time
 }
 
 type fileCacheEnvelope struct {
@@ -159,39 +189,115 @@ func NewFileCache(dir string) (*FileCache, error) {
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return nil, &Error{Kind: ErrInvalidConfig, Op: "file-cache", Message: err.Error(), Err: err}
 	}
-	return &FileCache{dir: abs, clock: time.Now}, nil
+	return &FileCache{
+		dir:           abs,
+		maxEntryBytes: DefaultLimits().MaxCacheEnvelopeBytes,
+		clock:         time.Now,
+	}, nil
+}
+
+func (c *FileCache) fileName(key string) string {
+	// Always hash the key with SHA-256 so path traversal is impossible.
+	return DefaultCacheNameFilter(key) + ".spc"
 }
 
 func (c *FileCache) filePath(key string) string {
-	// Always hash the key with SHA-256 so path traversal is impossible.
-	return filepath.Join(c.dir, DefaultCacheNameFilter(key)+".spc")
+	return filepath.Join(c.dir, c.fileName(key))
 }
 
-// Get reads the cached entry for key, removing it if expired.
+func (c *FileCache) maxBytes() int64 {
+	if c.maxEntryBytes > 0 {
+		return c.maxEntryBytes
+	}
+	return DefaultLimits().MaxCacheEnvelopeBytes
+}
+
+// Get reads the cached entry for key, refusing symlinks and special files,
+// bounding read bytes before JSON decoding, and removing expired or corrupt entries.
 func (c *FileCache) Get(_ context.Context, key string) ([]byte, bool, error) {
-	p := c.filePath(key)
-	raw, err := os.ReadFile(p)
+	name := c.fileName(key)
+	f, err := openCacheFileSafe(c.dir, name)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, err
 	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, &Error{
+			Kind:    ErrBlockedURL,
+			Op:      "file-cache",
+			Message: "cache entry is not a regular file",
+		}
+	}
+
+	// Account for outer JSON envelope + base64 expansion of Data (~1.34x).
+	maxRaw := c.maxBytes()*2 + 4096
+	if info.Size() > maxRaw {
+		return nil, false, &Error{
+			Kind:    ErrLimitExceeded,
+			Op:      "file-cache",
+			Message: fmt.Sprintf("cache file size %d exceeds maximum %d bytes", info.Size(), maxRaw),
+		}
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxRaw+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(raw)) > maxRaw {
+		return nil, false, &Error{
+			Kind:    ErrLimitExceeded,
+			Op:      "file-cache",
+			Message: fmt.Sprintf("cache file exceeds maximum %d bytes", maxRaw),
+		}
+	}
+
 	var env fileCacheEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		_ = os.Remove(p)
+		_ = c.removeSafe(name)
 		return nil, false, nil
 	}
+	if int64(len(env.Data)) > c.maxBytes() {
+		_ = c.removeSafe(name)
+		return nil, false, &Error{
+			Kind:    ErrLimitExceeded,
+			Op:      "file-cache",
+			Message: fmt.Sprintf("cache payload size %d exceeds maximum %d bytes", len(env.Data), c.maxBytes()),
+		}
+	}
 	if env.ExpiresAt > 0 && c.clock().Unix() > env.ExpiresAt {
-		_ = os.Remove(p)
+		_ = c.removeSafe(name)
 		return nil, false, nil
 	}
 	return env.Data, true, nil
 }
 
+func (c *FileCache) removeSafe(name string) error {
+	root, err := os.OpenRoot(c.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Remove(name)
+}
+
 // Set writes data atomically via a temporary file in the cache directory with
 // 0600 permissions and renames it into place.
 func (c *FileCache) Set(_ context.Context, key string, data []byte, ttl time.Duration) error {
+	if int64(len(data)) > c.maxBytes() {
+		return &Error{
+			Kind:    ErrLimitExceeded,
+			Op:      "file-cache",
+			Message: fmt.Sprintf("cache entry size %d exceeds maximum %d bytes", len(data), c.maxBytes()),
+		}
+	}
 	var exp int64
 	if ttl > 0 {
 		exp = c.clock().Add(ttl).Unix()
@@ -231,8 +337,8 @@ func (c *FileCache) Set(_ context.Context, key string, data []byte, ttl time.Dur
 
 // Delete removes the cached file for key if present.
 func (c *FileCache) Delete(_ context.Context, key string) error {
-	err := os.Remove(c.filePath(key))
-	if err != nil && !os.IsNotExist(err) {
+	err := c.removeSafe(c.fileName(key))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

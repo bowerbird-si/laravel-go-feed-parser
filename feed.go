@@ -1,4 +1,5 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
@@ -28,6 +29,7 @@ type Feed struct {
 	orderByDate    bool
 	itemLimit      int
 	maxItems       int
+	maxEnclosures  int
 	linksCached    bool
 	linksMap       map[string][]string
 	itemsCached    bool
@@ -181,6 +183,7 @@ func (f *Feed) SubscribeURL(permanent bool) string {
 	if u == "" {
 		return ""
 	}
+	u = RemoveURLCredentials(u)
 	sanitized := f.sanitize(u, ConstructIRI, "")
 	return strings.ReplaceAll(sanitized, "&amp;", "&")
 }
@@ -615,11 +618,18 @@ func (f *Feed) Links(rel string) []string {
 			joined := strings.Join(linkVals, ",")
 			re := regexp.MustCompile(`(?i)<([^>]+)>\s*;\s*rel\s*=\s*"?` + regexp.QuoteMeta(rel) + `"?\s*(?:,|$)`)
 			if matches := re.FindAllStringSubmatch(joined, -1); len(matches) > 0 {
+				base := RemoveURLCredentials(f.feedURL)
 				out := make([]string, 0, len(matches))
 				for _, m := range matches {
-					out = append(out, m[1])
+					rawTarget := strings.TrimSpace(m[1])
+					sanitized := f.sanitize(rawTarget, ConstructIRI, base)
+					if sanitized != "" {
+						out = append(out, sanitized)
+					}
 				}
-				return out
+				if len(out) > 0 {
+					return out
+				}
 			}
 		}
 	}
@@ -733,26 +743,29 @@ func (f *Feed) ItemsSlice(start, count int) []*Item {
 	if !f.itemsCached {
 		f.itemsCached = true
 		if len(f.multifeedFeeds) > 0 {
-			return MergeItems(f.multifeedFeeds, start, count, f.itemLimit)
-		}
-		var raw []*Element
-		raw = append(raw, f.FeedTags(NamespaceAtom10, "entry")...)
-		raw = append(raw, f.FeedTags(NamespaceAtom03, "entry")...)
-		raw = append(raw, f.FeedTags(NamespaceRSS10, "item")...)
-		raw = append(raw, f.FeedTags(NamespaceRSS090, "item")...)
-		raw = append(raw, f.ChannelTags(NamespaceRSS20, "item")...)
+			f.items = MergeItems(f.multifeedFeeds, 0, 0, f.itemLimit)
+			f.orderedItems = f.items
+			f.orderedCached = true
+		} else {
+			var raw []*Element
+			raw = append(raw, f.FeedTags(NamespaceAtom10, "entry")...)
+			raw = append(raw, f.FeedTags(NamespaceAtom03, "entry")...)
+			raw = append(raw, f.FeedTags(NamespaceRSS10, "item")...)
+			raw = append(raw, f.FeedTags(NamespaceRSS090, "item")...)
+			raw = append(raw, f.ChannelTags(NamespaceRSS20, "item")...)
 
-		limit := len(raw)
-		if f.maxItems > 0 && limit > f.maxItems {
-			limit = f.maxItems
-		}
-		f.items = make([]*Item, 0, limit)
-		for i := 0; i < limit; i++ {
-			f.items = append(f.items, &Item{
-				feed:      f,
-				elem:      raw[i],
-				sanitizer: f.sanitizer,
-			})
+			limit := len(raw)
+			if f.maxItems > 0 && limit > f.maxItems {
+				limit = f.maxItems
+			}
+			f.items = make([]*Item, 0, limit)
+			for i := 0; i < limit; i++ {
+				f.items = append(f.items, &Item{
+					feed:      f,
+					elem:      raw[i],
+					sanitizer: f.sanitizer,
+				})
+			}
 		}
 	}
 
@@ -849,7 +862,7 @@ func atom03ConstructType(attribs map[string]map[string]string) ConstructType {
 		mode = ConstructBase64
 	}
 	if t, ok := unns["type"]; ok {
-		switch strings.ToLower(strings.TrimSpace(t)) {
+		switch strings.ToLower(ParseMIME(t)) {
 		case "text", "text/plain":
 			return ConstructText | mode
 		case "html", "text/html":
@@ -857,7 +870,7 @@ func atom03ConstructType(attribs map[string]map[string]string) ConstructType {
 		case "xhtml", "application/xhtml+xml":
 			return ConstructXHTML | mode
 		default:
-			return ConstructNone | mode
+			return ConstructText | mode
 		}
 	}
 	return ConstructText | mode
@@ -866,15 +879,15 @@ func atom03ConstructType(attribs map[string]map[string]string) ConstructType {
 func atom10ConstructType(attribs map[string]map[string]string) ConstructType {
 	unns := attribs[""]
 	if t, ok := unns["type"]; ok {
-		switch strings.ToLower(strings.TrimSpace(t)) {
-		case "text":
+		switch strings.ToLower(ParseMIME(t)) {
+		case "text", "text/plain":
 			return ConstructText
-		case "html":
+		case "html", "text/html":
 			return ConstructHTML
-		case "xhtml":
+		case "xhtml", "application/xhtml+xml":
 			return ConstructXHTML
 		default:
-			return ConstructNone
+			return ConstructText
 		}
 	}
 	return ConstructText
@@ -883,19 +896,19 @@ func atom10ConstructType(attribs map[string]map[string]string) ConstructType {
 func atom10ContentConstructType(attribs map[string]map[string]string) ConstructType {
 	unns := attribs[""]
 	if t, ok := unns["type"]; ok {
-		lower := strings.ToLower(strings.TrimSpace(t))
+		lower := strings.ToLower(ParseMIME(t))
 		switch lower {
-		case "text":
+		case "text", "text/plain":
 			return ConstructText
-		case "html":
+		case "html", "text/html":
 			return ConstructHTML
-		case "xhtml":
+		case "xhtml", "application/xhtml+xml":
 			return ConstructXHTML
 		}
 		if strings.HasSuffix(lower, "+xml") || strings.HasSuffix(lower, "/xml") || strings.HasPrefix(lower, "text/") {
-			return ConstructNone
+			return ConstructText
 		}
-		return ConstructBase64
+		return ConstructBase64 | ConstructText
 	}
 	return ConstructText
 }
@@ -907,6 +920,11 @@ func collectLinks(
 	includeGUID bool,
 ) map[string][]string {
 	links := make(map[string][]string)
+	addLink := func(rel, href, base string) {
+		if sanitized := sanitizeFn(href, ConstructIRI, base); sanitized != "" {
+			links[rel] = append(links[rel], sanitized)
+		}
+	}
 
 	for _, l := range getTags(NamespaceAtom10, "link") {
 		if href, ok := l.Attr("", "href"); ok {
@@ -914,7 +932,7 @@ func collectLinks(
 			if !hasRel || rel == "" {
 				rel = "alternate"
 			}
-			links[rel] = append(links[rel], sanitizeFn(href, ConstructIRI, getBase(l)))
+			addLink(rel, href, getBase(l))
 		}
 	}
 	for _, l := range getTags(NamespaceAtom03, "link") {
@@ -923,23 +941,23 @@ func collectLinks(
 			if !hasRel || rel == "" {
 				rel = "alternate"
 			}
-			links[rel] = append(links[rel], sanitizeFn(href, ConstructIRI, getBase(l)))
+			addLink(rel, href, getBase(l))
 		}
 	}
 	if l := getTags(NamespaceRSS10, "link"); len(l) > 0 {
-		links["alternate"] = append(links["alternate"], sanitizeFn(l[0].Data, ConstructIRI, getBase(l[0])))
+		addLink("alternate", l[0].Data, getBase(l[0]))
 	}
 	if l := getTags(NamespaceRSS090, "link"); len(l) > 0 {
-		links["alternate"] = append(links["alternate"], sanitizeFn(l[0].Data, ConstructIRI, getBase(l[0])))
+		addLink("alternate", l[0].Data, getBase(l[0]))
 	}
 	if l := getTags(NamespaceRSS20, "link"); len(l) > 0 {
-		links["alternate"] = append(links["alternate"], sanitizeFn(l[0].Data, ConstructIRI, getBase(l[0])))
+		addLink("alternate", l[0].Data, getBase(l[0]))
 	}
 	if includeGUID {
 		if g := getTags(NamespaceRSS20, "guid"); len(g) > 0 {
 			isPerma, hasAttr := g[0].Attr("", "isPermaLink")
 			if !hasAttr || strings.EqualFold(strings.TrimSpace(isPerma), "true") {
-				links["alternate"] = append(links["alternate"], sanitizeFn(g[0].Data, ConstructIRI, getBase(g[0])))
+				addLink("alternate", g[0].Data, getBase(g[0]))
 			}
 		}
 	}

@@ -26,6 +26,31 @@ func loadJSONFile[T any](t *testing.T, relPath string) T {
 	return out
 }
 
+func indexFixturesByID[T any](t *testing.T, items []T, idOf func(T) string) map[string]T {
+	t.Helper()
+	out := make(map[string]T, len(items))
+	for _, item := range items {
+		id := idOf(item)
+		if id == "" {
+			t.Fatalf("fixture entry has empty id")
+		}
+		if _, dup := out[id]; dup {
+			t.Fatalf("duplicate fixture id %q", id)
+		}
+		out[id] = item
+	}
+	return out
+}
+
+func requireFixture[T any](t *testing.T, m map[string]T, id string) T {
+	t.Helper()
+	v, ok := m[id]
+	if !ok {
+		t.Fatalf("missing expected fixture for case id %q", id)
+	}
+	return v
+}
+
 func TestConformanceDates(t *testing.T) {
 	type dateCase struct {
 		ID    string `json:"id"`
@@ -44,17 +69,14 @@ func TestConformanceDates(t *testing.T) {
 		Cases []dateFixture `json:"cases"`
 	}](t, "fixtures/dates.json")
 
-	expByID := make(map[string]dateFixture, len(fixtures.Cases))
-	for _, f := range fixtures.Cases {
-		expByID[f.ID] = f
-	}
+	expByID := indexFixturesByID(t, fixtures.Cases, func(f dateFixture) string { return f.ID })
 	if len(cases.Cases) != len(fixtures.Cases) {
 		t.Fatalf("case/fixture count mismatch: %d vs %d", len(cases.Cases), len(fixtures.Cases))
 	}
 
 	for _, c := range cases.Cases {
 		t.Run(c.ID, func(t *testing.T) {
-			exp := expByID[c.ID]
+			exp := requireFixture(t, expByID, c.ID)
 			got, ok := feedparser.ParseDate(c.Input)
 			if exp.Timestamp == nil {
 				if ok {
@@ -91,14 +113,14 @@ func TestConformanceIRI(t *testing.T) {
 		Cases []iriFixture `json:"cases"`
 	}](t, "fixtures/iri.json")
 
-	expByID := make(map[string]iriFixture, len(fixtures.Cases))
-	for _, f := range fixtures.Cases {
-		expByID[f.ID] = f
+	expByID := indexFixturesByID(t, fixtures.Cases, func(f iriFixture) string { return f.ID })
+	if len(cases.Cases) != len(fixtures.Cases) {
+		t.Fatalf("case/fixture count mismatch: %d vs %d", len(cases.Cases), len(fixtures.Cases))
 	}
 
 	for _, c := range cases.Cases {
 		t.Run(c.ID, func(t *testing.T) {
-			exp := expByID[c.ID]
+			exp := requireFixture(t, expByID, c.ID)
 			res, ok := feedparser.AbsolutizeIRI(feedparser.ParseIRI(c.Base), feedparser.ParseIRI(c.Relative))
 			if exp.Result == nil {
 				if ok {
@@ -144,9 +166,9 @@ func TestConformanceSanitize(t *testing.T) {
 		Cases []sanFixture `json:"cases"`
 	}](t, "fixtures/sanitize.json")
 
-	expByID := make(map[string]sanFixture, len(fixtures.Cases))
-	for _, f := range fixtures.Cases {
-		expByID[f.ID] = f
+	expByID := indexFixturesByID(t, fixtures.Cases, func(f sanFixture) string { return f.ID })
+	if len(rawCases.Cases) != len(fixtures.Cases) {
+		t.Fatalf("case/fixture count mismatch: %d vs %d", len(rawCases.Cases), len(fixtures.Cases))
 	}
 
 	for _, raw := range rawCases.Cases {
@@ -160,7 +182,7 @@ func TestConformanceSanitize(t *testing.T) {
 		_, hasStripAttrs := rawMap["strip_attributes"]
 
 		t.Run(c.ID, func(t *testing.T) {
-			exp := expByID[c.ID]
+			exp := requireFixture(t, expByID, c.ID)
 			san := feedparser.NewSanitizer()
 			if hasStripTags {
 				san.StripHTMLTags = c.StripHTMLTags
@@ -244,14 +266,14 @@ func TestConformanceDiscovery(t *testing.T) {
 		Cases []discFixture `json:"cases"`
 	}](t, "fixtures/discovery.json")
 
-	expByID := make(map[string]discFixture, len(fixtures.Cases))
-	for _, f := range fixtures.Cases {
-		expByID[f.ID] = f
+	expByID := indexFixturesByID(t, fixtures.Cases, func(f discFixture) string { return f.ID })
+	if len(cases.Cases) != len(fixtures.Cases) {
+		t.Fatalf("case/fixture count mismatch: %d vs %d", len(cases.Cases), len(fixtures.Cases))
 	}
 
 	for _, c := range cases.Cases {
 		t.Run(c.ID, func(t *testing.T) {
-			exp := expByID[c.ID]
+			exp := requireFixture(t, expByID, c.ID)
 			switch c.Kind {
 			case "sniffer":
 				body := []byte(c.Body)
@@ -337,14 +359,14 @@ func TestConformanceEncodings(t *testing.T) {
 		Cases []encFixture `json:"cases"`
 	}](t, "fixtures/encodings.json")
 
-	expByID := make(map[string]encFixture, len(fixtures.Cases))
-	for _, f := range fixtures.Cases {
-		expByID[f.ID] = f
+	expByID := indexFixturesByID(t, fixtures.Cases, func(f encFixture) string { return f.ID })
+	if len(cases.Cases) != len(fixtures.Cases) {
+		t.Fatalf("case/fixture count mismatch: %d vs %d", len(cases.Cases), len(fixtures.Cases))
 	}
 
 	for _, c := range cases.Cases {
 		t.Run(c.ID, func(t *testing.T) {
-			exp := expByID[c.ID]
+			exp := requireFixture(t, expByID, c.ID)
 			raw := []byte(c.XML)
 			if c.XMLBase64 != "" {
 				var err error
@@ -764,14 +786,14 @@ func TestConformanceFeeds(t *testing.T) {
 		Cases []feedFixture `json:"cases"`
 	}](t, "fixtures/feeds.json")
 
-	expByID := make(map[string]feedFixture, len(fixtures.Cases))
-	for _, f := range fixtures.Cases {
-		expByID[f.ID] = f
+	expByID := indexFixturesByID(t, fixtures.Cases, func(f feedFixture) string { return f.ID })
+	if len(cases.Cases) != len(fixtures.Cases) {
+		t.Fatalf("case/fixture count mismatch: %d vs %d", len(cases.Cases), len(fixtures.Cases))
 	}
 
 	for _, c := range cases.Cases {
 		t.Run(c.ID, func(t *testing.T) {
-			exp := expByID[c.ID]
+			exp := requireFixture(t, expByID, c.ID)
 			if c.Kind == "merge" {
 				feeds := make([]*feedparser.Feed, 0, len(c.Feeds))
 				for _, x := range c.Feeds {

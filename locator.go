@@ -1,4 +1,5 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
@@ -39,10 +40,12 @@ type Locator struct {
 	resp      *HTTPResponse
 }
 
-// NewLocator creates a [*Locator] for an HTML response.
+// NewLocator creates a [*Locator] for an HTML response. A negative
+// maxCheckedFeeds falls back to limits.MaxCheckedFeeds; 0 explicitly probes no
+// candidate feeds.
 func NewLocator(resp *HTTPResponse, client HTTPClient, maxCheckedFeeds int, limits Limits) *Locator {
 	limits = limits.withDefaults()
-	if maxCheckedFeeds <= 0 {
+	if maxCheckedFeeds < 0 {
 		maxCheckedFeeds = limits.MaxCheckedFeeds
 	}
 	loc := &Locator{
@@ -58,8 +61,10 @@ func NewLocator(resp *HTTPResponse, client HTTPClient, maxCheckedFeeds int, limi
 		if len(body) > limits.MaxHTMLInputBytes {
 			body = body[:limits.MaxHTMLInputBytes]
 		}
-		if doc, err := html.Parse(bytes.NewReader(body)); err == nil {
-			loc.doc = doc
+		if preflightHTMLBudget(body, limits) {
+			if doc, err := html.Parse(bytes.NewReader(body)); err == nil {
+				loc.doc = doc
+			}
 		}
 	}
 	return loc
@@ -78,9 +83,22 @@ func DiscoverLinksFromHTML(htmlBody []byte, pageURL string, limits Limits) []Can
 	if len(htmlBody) > limits.MaxHTMLInputBytes {
 		htmlBody = htmlBody[:limits.MaxHTMLInputBytes]
 	}
+	if !preflightHTMLBudget(htmlBody, limits) {
+		return nil
+	}
 	doc, err := html.Parse(bytes.NewReader(htmlBody))
 	if err != nil {
 		return nil
+	}
+	return discoverLinksFromDoc(doc, pageURL, limits, limits.MaxDiscoveryCandidates)
+}
+
+func discoverLinksFromDoc(doc *html.Node, pageURL string, limits Limits, maxCandidates int) []CandidateLink {
+	if doc == nil || maxCandidates <= 0 {
+		return nil
+	}
+	if maxCandidates > limits.MaxDiscoveryCandidates {
+		maxCandidates = limits.MaxDiscoveryCandidates
 	}
 
 	httpBase := pageURL
@@ -89,6 +107,7 @@ func DiscoverLinksFromHTML(htmlBody []byte, pageURL string, limits Limits) []Can
 	var order int
 	var links []CandidateLink
 	seen := make(map[string]struct{})
+	totalBytes := 0
 
 	// First pass: find first <base href> and its document order position.
 	var findBase func(n *html.Node, depth int, count *int)
@@ -100,7 +119,7 @@ func DiscoverLinksFromHTML(htmlBody []byte, pageURL string, limits Limits) []Can
 		order++
 		if n.Type == html.ElementNode && strings.EqualFold(n.Data, "base") && basePos == 0 {
 			if href, ok := htmlAttr(n, "href"); ok {
-				if resolved, ok := AbsolutizeURL(strings.TrimSpace(href), httpBase); ok {
+				if resolved, ok := AbsolutizeURL(strings.TrimSpace(href), httpBase); ok && len(resolved) <= limits.MaxURLLength {
 					base = resolved
 					basePos = order
 				}
@@ -115,11 +134,15 @@ func DiscoverLinksFromHTML(htmlBody []byte, pageURL string, limits Limits) []Can
 
 	// Second pass: collect matching <link>, <a>, <area> in SimplePie tag order: link, then a, then area.
 	for _, targetTag := range []string{"link", "a", "area"} {
+		if len(links) >= maxCandidates || totalBytes >= limits.MaxDiscoveryBytes {
+			break
+		}
 		pos := 0
 		count := 0
 		var walk func(n *html.Node, depth int)
 		walk = func(n *html.Node, depth int) {
-			if n == nil || depth > limits.MaxHTMLDepth || count > limits.MaxHTMLNodes {
+			if n == nil || depth > limits.MaxHTMLDepth || count > limits.MaxHTMLNodes ||
+				len(links) >= maxCandidates || totalBytes >= limits.MaxDiscoveryBytes {
 				return
 			}
 			count++
@@ -133,11 +156,15 @@ func DiscoverLinksFromHTML(htmlBody []byte, pageURL string, limits Limits) []Can
 					if basePos > 0 && pos > basePos {
 						effectiveBase = base
 					}
-					if resolved, ok := AbsolutizeURL(strings.TrimSpace(hrefRaw), effectiveBase); ok {
+					if resolved, ok := AbsolutizeURL(strings.TrimSpace(hrefRaw), effectiveBase); ok && len(resolved) <= limits.MaxURLLength {
 						typeRaw, hasType := htmlAttr(n, "type")
 						if isAutodiscoveryRel(rels, hasType, typeRaw) {
 							if _, dup := seen[resolved]; !dup {
+								if totalBytes+len(resolved) > limits.MaxDiscoveryBytes {
+									return
+								}
 								seen[resolved] = struct{}{}
+								totalBytes += len(resolved)
 								title, _ := htmlAttr(n, "title")
 								links = append(links, CandidateLink{
 									URL:   resolved,
@@ -385,7 +412,11 @@ func (l *Locator) resolveBase() {
 }
 
 func (l *Locator) probeAutodiscovery(ctx context.Context) []*HTTPResponse {
-	candidates := DiscoverLinksFromHTML(l.resp.Body, l.HTTPBase, l.Limits)
+	remaining := l.MaxCheckedFeeds - l.CheckedFeeds
+	if remaining <= 0 {
+		return nil
+	}
+	candidates := discoverLinksFromDoc(l.doc, l.HTTPBase, l.Limits, remaining)
 	var working []*HTTPResponse
 	for _, cand := range candidates {
 		if l.CheckedFeeds >= l.MaxCheckedFeeds {
@@ -415,10 +446,15 @@ func (l *Locator) collectBodyLinks() {
 	remoteSeen := make(map[string]struct{})
 	seenBase := false
 	count := 0
+	totalLinks := 0
+	totalBytes := 0
+	maxLinks := l.Limits.MaxDiscoveryCandidates
+	maxBytes := l.Limits.MaxDiscoveryBytes
 
 	var walk func(n *html.Node, depth int)
 	walk = func(n *html.Node, depth int) {
-		if n == nil || depth > l.Limits.MaxHTMLDepth || count > l.Limits.MaxHTMLNodes {
+		if n == nil || depth > l.Limits.MaxHTMLDepth || count > l.Limits.MaxHTMLNodes ||
+			totalLinks >= maxLinks || totalBytes >= maxBytes {
 			return
 		}
 		count++
@@ -436,16 +472,23 @@ func (l *Locator) collectBodyLinks() {
 						if seenBase && l.baseSeen {
 							effectiveBase = l.Base
 						}
-						if resolved, ok := AbsolutizeURL(href, effectiveBase); ok {
+						if resolved, ok := AbsolutizeURL(href, effectiveBase); ok && len(resolved) <= l.Limits.MaxURLLength {
+							if totalBytes+len(resolved) > maxBytes {
+								return
+							}
 							if parsed.Authority == "" || strings.EqualFold(parsed.Authority, current.Authority) {
 								if _, dup := localSeen[resolved]; !dup {
 									localSeen[resolved] = struct{}{}
 									l.local = append(l.local, resolved)
+									totalLinks++
+									totalBytes += len(resolved)
 								}
 							} else {
 								if _, dup := remoteSeen[resolved]; !dup {
 									remoteSeen[resolved] = struct{}{}
 									l.elsewhere = append(l.elsewhere, resolved)
+									totalLinks++
+									totalBytes += len(resolved)
 								}
 							}
 						}

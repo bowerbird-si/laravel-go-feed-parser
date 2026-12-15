@@ -58,6 +58,7 @@ core = true
 tests = [
   "conformance_test.go::TestConformanceFeeds/feed-rss091-netscape",
   "testdata/conformance/fixtures/feeds.json#feed-rss091-netscape",
+  "fetch_cache_test.go::TestParityTargetedEvidence",
 ]
 
 [[ability]]
@@ -131,7 +132,10 @@ id = "encoding.output_encoding"
 upstream = "SimplePie::set_output_encoding() and get_encoding()"
 status = "covered"
 core = false
-tests = ["fetch_cache_test.go::TestFetchAllAndOutputEncodingAndCustomDateCallback"]
+tests = [
+  "fetch_cache_test.go::TestFetchAllAndOutputEncodingAndCustomDateCallback",
+  "fetch_cache_test.go::TestParityTargetedEvidence",
+]
 
 [[ability]]
 id = "feed.title_and_description"
@@ -151,6 +155,7 @@ core = true
 tests = [
   "conformance_test.go::TestConformanceFeeds/feed-atom10-full",
   "fetch_cache_test.go::TestFetchConditional304AndCacheAndPermanent301",
+  "security_hardening_test.go::TestSecurityHTTPLinkHeaderSanitized",
 ]
 
 [[ability]]
@@ -183,6 +188,7 @@ tests = [
   "conformance_test.go::TestConformanceFeeds/feed-atom10-full",
   "testdata/conformance/fixtures/feeds.json#feed-rss20-full",
   "testdata/conformance/fixtures/feeds.json#feed-rss10-rdf",
+  "security_hardening_test.go::TestSecurityHTTPLinkHeaderSanitized",
 ]
 
 [[ability]]
@@ -232,6 +238,7 @@ tests = [
   "conformance_test.go::TestConformanceFeeds/feed-ordering-dateless-and-slice",
   "testdata/conformance/fixtures/feeds.json#feed-ordering-dateless-and-slice",
   "testdata/conformance/fixtures/feeds.json#feed-ordering-disabled",
+  "fetch_cache_test.go::TestParityTargetedEvidence",
 ]
 
 [[ability]]
@@ -243,6 +250,7 @@ tests = [
   "conformance_test.go::TestConformanceFeeds/feed-merge-items",
   "testdata/conformance/fixtures/feeds.json#feed-merge-items",
   "fetch_cache_test.go::TestFetchAllAndOutputEncodingAndCustomDateCallback",
+  "fetch_cache_test.go::TestFetchAllRepeatedAccessors",
 ]
 
 [[ability]]
@@ -506,6 +514,7 @@ core = false
 tests = [
   "conformance_test.go::TestConformanceDiscovery",
   "fetch_cache_test.go::TestAutodiscoveryEndToEndAndForceFeed",
+  "fetch_cache_test.go::TestParityTargetedEvidence",
 ]
 
 [[ability]]
@@ -536,8 +545,14 @@ tests = [
   "security_test.go::TestSecurityXMLBounds",
   "security_test.go::TestSecurityBlockedIPsAndSchemes",
   "security_test.go::TestSecuritySSRFPostDNSAndRedirectAndDecompression",
+  "security_hardening_test.go::TestSecurityZonedIPv6UserinfoAndFixProtocol",
+  "security_hardening_test.go::TestSecurityMultiHopRedirectCredentialScrubbing",
+  "security_hardening_test.go::TestSecurityXMLDuplicateAttrStartTagAndUTF16DTD",
+  "security_hardening_test.go::TestSecurityLinearDotSegmentsAndHTMLPreflightBudget",
+  "security_hardening_test.go::TestSecurityPinnedTLSHostnameVerification",
   "laravelfeedparser/feedparser_test.go::TestSSRFRedirectBoundsAndGzipBombThroughLaravelHTTPClient",
   "laravelfeedparser/feedparser_test.go::TestSSRFPostDNSBlockedOnRealTransport",
+  "laravelfeedparser/feedparser_test.go::TestParserOptionsPropagateLimitsToLaravelHTTPTransport",
 ]
 
 [[ability]]
@@ -548,7 +563,9 @@ core = true
 tests = [
   "fetch_cache_test.go::TestFetchConditional304AndCacheAndPermanent301",
   "fetch_cache_test.go::TestFetchForceCacheFallback",
+  "fetch_cache_test.go::TestAutodiscoveryPointerExpiry",
   "security_test.go::TestSecurityFileCacheNoPathTraversal",
+  "security_hardening_test.go::TestSecurityFileCacheRefusesSymlinkFIFOAndOversized",
   "laravelfeedparser/feedparser_test.go::TestFetchCacheConditionalAndAutodiscovery",
   "laravelfeedparser/feedparser_test.go::TestNamedCacheStoreAndFetchAllAndParse",
 ]

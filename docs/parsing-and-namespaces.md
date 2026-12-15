@@ -28,7 +28,7 @@ Accessors follow SimplePie's namespace fallback order:
 
 ## Ordering, slicing, and merging feeds
 
-By default, `Feed.Items()` sorts items newest-first while preserving original feed order for undated items and placing dateless items after dated ones when mixed. Call `WithOrderByDate(false)` to keep document order.
+By default, `Feed.Items()` sorts items newest-first while preserving original feed order for equal timestamps and placing undated items before dated ones (matching `SimplePie::sort_items()`). Call `WithOrderByDate(false)` to keep document order.
 
 - `Feed.ItemsSlice(start, length)` slices the sorted item list.
 - `Feed.ItemQuantity(max)` returns the item count, capped at `max` when `max > 0`.
@@ -58,9 +58,9 @@ Use `Item.Date()` / `Item.UpdatedDate()` for UTC `*time.Time` values (format wit
 `feedparser` detects encodings using RFC 3023 precedence:
 
 1. Explicit `WithInputEncoding(...)` override (if configured)
-2. HTTP `Content-Type` charset parameter (when fetched over HTTP)
+2. HTTP `Content-Type` charset parameter (when fetched over HTTP; `text/xml` without a charset parameter also adds `US-ASCII` per RFC 3023)
 3. UTF-8, UTF-16BE/LE, or UTF-32BE/LE BOM
 4. XML declaration `encoding="..."` attribute
-5. Fallback to `UTF-8`, `Windows-1252`, and `ISO-8859-1`
+5. Fallback to `UTF-8` and `ISO-8859-1`
 
 Legacy encodings (including `ISO-8859-*`, `Windows-1252`, `Shift_JIS`, `EUC-JP`, `EUC-KR`, `GBK`, `GB18030`, `Big5`, `KOI8-R`, `KOI8-U`, and `IBM866`) are transcoded to UTF-8 via `golang.org/x/text`. Use `WithOutputEncoding(...)` if a downstream consumer requires a non-UTF-8 output encoding.

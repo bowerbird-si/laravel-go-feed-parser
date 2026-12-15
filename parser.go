@@ -1,4 +1,5 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
@@ -30,6 +31,7 @@ type Parser struct {
 	forceCacheFallback         bool
 	autodiscovery              LocatorLevel
 	maxCheckedFeeds            int
+	maxCheckedFeedsSet         bool
 	forceFeed                  bool
 	orderByDate                bool
 	itemLimit                  int
@@ -69,6 +71,9 @@ func New(opts ...Option) (*Parser, error) {
 		return nil, err
 	}
 	p.limits = p.limits.withDefaults()
+	if !p.maxCheckedFeedsSet {
+		p.maxCheckedFeeds = p.limits.MaxCheckedFeeds
+	}
 	p.sanitizer.Limits = p.limits
 	p.fetchOpts.MaxRedirects = p.limits.MaxRedirects
 	p.fetchOpts.MaxResponseBytes = p.limits.MaxResponseBytes
@@ -78,11 +83,27 @@ func New(opts ...Option) (*Parser, error) {
 	return p, nil
 }
 
+// Limits returns a copy of the parser's effective safety bounds.
+func (p *Parser) Limits() Limits {
+	if p == nil {
+		return DefaultLimits()
+	}
+	return p.limits
+}
+
+// FetchOptions returns a copy of the parser's effective HTTP fetch options.
+func (p *Parser) FetchOptions() FetchOptions {
+	if p == nil {
+		return DefaultFetchOptions()
+	}
+	return p.fetchOpts
+}
+
 // WithLimits sets parser, HTML, and HTTP size/count/depth bounds.
 func WithLimits(l Limits) Option {
 	return func(p *Parser) {
 		p.limits = l
-		if l.MaxCheckedFeeds > 0 {
+		if l.MaxCheckedFeeds > 0 && !p.maxCheckedFeedsSet {
 			p.maxCheckedFeeds = l.MaxCheckedFeeds
 		}
 	}
@@ -212,6 +233,7 @@ func WithAutodiscovery(level LocatorLevel) Option {
 }
 
 // WithMaxCheckedFeeds caps candidate feed URLs probed during autodiscovery (default 10).
+// Setting 0 disables candidate probing.
 //
 // PHP equivalent: SimplePie\SimplePie::set_max_checked_feeds().
 func WithMaxCheckedFeeds(n int) Option {
@@ -221,6 +243,7 @@ func WithMaxCheckedFeeds(n int) Option {
 			return
 		}
 		p.maxCheckedFeeds = n
+		p.maxCheckedFeedsSet = true
 	}
 }
 
@@ -484,18 +507,19 @@ func (p *Parser) parseResponse(
 		rawCopy := make([]byte, len(data))
 		copy(rawCopy, data)
 		feed := &Feed{
-			root:         root,
-			rawData:      rawCopy,
-			feedURL:      feedURL,
-			permanentURL: permanentURL,
-			statusCode:   statusCode,
-			headers:      headers,
-			discovered:   discovered,
-			sanitizer:    p.sanitizer.Clone(),
-			dateParser:   p.dateParser,
-			orderByDate:  p.orderByDate,
-			itemLimit:    p.itemLimit,
-			maxItems:     p.limits.MaxItems,
+			root:          root,
+			rawData:       rawCopy,
+			feedURL:       RemoveURLCredentials(feedURL),
+			permanentURL:  RemoveURLCredentials(permanentURL),
+			statusCode:    statusCode,
+			headers:       headers,
+			discovered:    discovered,
+			sanitizer:     p.sanitizer.Clone(),
+			dateParser:    p.dateParser,
+			orderByDate:   p.orderByDate,
+			itemLimit:     p.itemLimit,
+			maxItems:      p.limits.MaxItems,
+			maxEnclosures: p.limits.MaxEnclosuresPerItem,
 		}
 		if feed.Type() == TypeNone {
 			return nil, &Error{
@@ -548,25 +572,31 @@ func (p *Parser) fetchWithDepth(ctx context.Context, targetURL string, autodisco
 	if p.cacheEnabled && p.cache != nil {
 		cacheKey = p.cacheNameFilter(targetURL)
 		if raw, ok, err := p.cache.Get(ctx, cacheKey); err == nil && ok {
-			var entry cachedFeedEntry
-			if jsonErr := json.Unmarshal(raw, &entry); jsonErr == nil && entry.Version == cacheEnvelopeVersion {
-				// URL collision check (matching SimplePie::fetch_data).
-				if entry.URL == targetURL {
-					// Cached autodiscovery pointer.
-					if entry.FeedURL != "" && entry.FeedURL != entry.URL {
-						if _, err := ValidateFetchURL(entry.FeedURL, p.fetchOpts.AllowPrivateNetworks); err == nil {
-							return p.fetchWithDepth(ctx, entry.FeedURL, autodiscoverRedirects+1)
-						}
-						_ = p.cache.Delete(ctx, cacheKey)
-					} else if len(entry.RawBody) > 0 {
-						cached = &entry
-						if p.clock().Unix() < entry.ExpiresAt {
-							sniffed := SniffContentType(entry.Headers, entry.RawBody)
-							parsedURL := entry.FinalURL
-							if parsedURL == "" {
-								parsedURL = entry.URL
+			if int64(len(raw)) > p.limits.MaxCacheEnvelopeBytes {
+				_ = p.cache.Delete(ctx, cacheKey)
+			} else {
+				var entry cachedFeedEntry
+				if jsonErr := json.Unmarshal(raw, &entry); jsonErr == nil && entry.Version == cacheEnvelopeVersion {
+					// URL collision check (matching SimplePie::fetch_data).
+					if entry.URL == targetURL {
+						// Cached autodiscovery pointer: enforce ExpiresAt freshness before following.
+						if entry.FeedURL != "" && entry.FeedURL != entry.URL {
+							if entry.ExpiresAt > 0 && p.clock().Unix() < entry.ExpiresAt {
+								if _, err := ValidateFetchURL(entry.FeedURL, p.fetchOpts.AllowPrivateNetworks); err == nil {
+									return p.fetchWithDepth(ctx, entry.FeedURL, autodiscoverRedirects+1)
+								}
 							}
-							return p.parseResponse(entry.RawBody, parsedURL, entry.PermanentURL, entry.StatusCode, entry.Headers, sniffed, nil)
+							_ = p.cache.Delete(ctx, cacheKey)
+						} else if len(entry.RawBody) > 0 && len(entry.RawBody) <= p.limits.MaxDocumentBytes {
+							cached = &entry
+							if entry.ExpiresAt > 0 && p.clock().Unix() < entry.ExpiresAt {
+								sniffed := SniffContentType(entry.Headers, entry.RawBody)
+								parsedURL := entry.FinalURL
+								if parsedURL == "" {
+									parsedURL = entry.URL
+								}
+								return p.parseResponse(entry.RawBody, parsedURL, entry.PermanentURL, entry.StatusCode, entry.Headers, sniffed, nil)
+							}
 						}
 					}
 				}
@@ -658,12 +688,12 @@ func (p *Parser) fetchWithDepth(ctx context.Context, targetURL string, autodisco
 				StatusCode:  r.StatusCode,
 			})
 		}
-		// Cache the autodiscovery mapping on the original URL.
-		if p.cacheEnabled && p.cache != nil && cacheKey != "" {
+		// Cache the autodiscovery mapping on the original URL when TTL > 0.
+		if p.cacheEnabled && p.cache != nil && cacheKey != "" && p.autodiscoveryCacheDuration > 0 {
 			p.saveCacheEntry(ctx, cacheKey, &cachedFeedEntry{
 				Version:   cacheEnvelopeVersion,
-				URL:       targetURL,
-				FeedURL:   first.FinalURL,
+				URL:       RemoveURLCredentials(targetURL),
+				FeedURL:   RemoveURLCredentials(first.FinalURL),
 				ExpiresAt: p.clock().Add(p.autodiscoveryCacheDuration).Unix(),
 			}, p.autodiscoveryCacheDuration)
 		}
@@ -679,31 +709,34 @@ func (p *Parser) fetchWithDepth(ctx context.Context, targetURL string, autodisco
 		return nil, err
 	}
 
-	if p.cacheEnabled && p.cache != nil {
-		finalURL := resp.FinalURL
+	if p.cacheEnabled && p.cache != nil && p.cacheDuration > 0 {
+		finalURL := RemoveURLCredentials(resp.FinalURL)
 		if finalURL == "" {
-			finalURL = targetURL
+			finalURL = RemoveURLCredentials(targetURL)
 		}
+		cleanTarget := RemoveURLCredentials(targetURL)
+		cleanPerm := RemoveURLCredentials(resp.PermanentURL)
+		safeHeaders := filterCacheHeaders(resp.Headers)
 		finalKey := p.cacheNameFilter(finalURL)
 		expiresAt := p.clock().Add(p.cacheDuration).Unix()
 		p.saveCacheEntry(ctx, finalKey, &cachedFeedEntry{
 			Version:      cacheEnvelopeVersion,
 			URL:          finalURL,
 			FinalURL:     finalURL,
-			PermanentURL: resp.PermanentURL,
+			PermanentURL: cleanPerm,
 			StatusCode:   resp.StatusCode,
-			Headers:      resp.Headers,
+			Headers:      safeHeaders,
 			RawBody:      resp.Body,
 			ExpiresAt:    expiresAt,
 		}, p.cacheDuration)
 		if len(discovered) == 0 && cacheKey != "" && cacheKey != finalKey {
 			p.saveCacheEntry(ctx, cacheKey, &cachedFeedEntry{
 				Version:      cacheEnvelopeVersion,
-				URL:          targetURL,
+				URL:          cleanTarget,
 				FinalURL:     finalURL,
-				PermanentURL: resp.PermanentURL,
+				PermanentURL: cleanPerm,
 				StatusCode:   resp.StatusCode,
-				Headers:      resp.Headers,
+				Headers:      safeHeaders,
 				RawBody:      resp.Body,
 				ExpiresAt:    expiresAt,
 			}, p.cacheDuration)
@@ -713,16 +746,33 @@ func (p *Parser) fetchWithDepth(ctx context.Context, targetURL string, autodisco
 	return feed, nil
 }
 
+// filterCacheHeaders retains only the response headers needed for feed parsing
+// and conditional revalidation, avoiding persisting sensitive headers like Set-Cookie.
+func filterCacheHeaders(h http.Header) http.Header {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(http.Header, 5)
+	for _, k := range []string{"Content-Type", "Content-Language", "ETag", "Last-Modified", "Link"} {
+		if vals := h.Values(k); len(vals) > 0 {
+			cp := make([]string, len(vals))
+			copy(cp, vals)
+			out[http.CanonicalHeaderKey(k)] = cp
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (p *Parser) saveCacheEntry(ctx context.Context, key string, entry *cachedFeedEntry, ttl time.Duration) {
-	if p.cache == nil || key == "" || entry == nil {
+	if p.cache == nil || key == "" || entry == nil || ttl <= 0 {
 		return
 	}
-	if raw, err := json.Marshal(entry); err == nil {
+	if raw, err := json.Marshal(entry); err == nil && int64(len(raw)) <= p.limits.MaxCacheEnvelopeBytes {
 		// Store for 2x ttl so stale entries remain available for conditional GET / force_cache_fallback.
-		storeTTL := ttl
-		if storeTTL > 0 {
-			storeTTL *= 2
-		}
+		storeTTL := ttl * 2
 		_ = p.cache.Set(ctx, key, raw, storeTTL)
 	}
 }

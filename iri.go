@@ -1,4 +1,6 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
+// SPDX-FileCopyrightText: 2008 Steve Minutillo
 
 package feedparser
 
@@ -362,18 +364,30 @@ func AbsolutizeIRI(base, relative IRI) (IRI, bool) {
 	return target, true
 }
 
+// maxAbsolutizedURLLength bounds resolved URL output to prevent memory
+// amplification when combining large base URLs with many relative links.
+const maxAbsolutizedURLLength = 8192
+
 // AbsolutizeURL resolves a relative URL against an absolute base URL, returning
-// the normalised URI and true on success.
+// the normalised URI and true on success. Returns ("", false) if the resolved
+// URL exceeds maxAbsolutizedURLLength.
 //
 // PHP equivalent: SimplePie\Misc::absolutize_url().
 func AbsolutizeURL(relative, base string) (string, bool) {
+	if len(relative) > maxAbsolutizedURLLength*2 || len(base) > maxAbsolutizedURLLength*2 {
+		return "", false
+	}
 	baseIRI := ParseIRI(base)
 	relIRI := ParseIRI(relative)
 	resolved, ok := AbsolutizeIRI(baseIRI, relIRI)
 	if !ok {
 		return "", false
 	}
-	return resolved.GetURI(), true
+	out := resolved.GetURI()
+	if len(out) > maxAbsolutizedURLLength {
+		return "", false
+	}
+	return out, true
 }
 
 // NormalizeURL parses and normalises a URL/IRI string.
@@ -446,11 +460,16 @@ func FixProtocol(raw string) string {
 	}
 	u := NormalizeURL(raw)
 	parsed := ParseURL(u)
-	if parsed.Scheme != "" && parsed.Scheme != "http" && parsed.Scheme != "https" {
+	// Only rewrite SimplePie's documented feed-protocol aliases to http://;
+	// preserve other explicit schemes (such as file://, ftp://, gopher://)
+	// so ValidateFetchURL rejects them instead of turning them into HTTP requests.
+	switch strings.ToLower(parsed.Scheme) {
+	case "feed", "itpc", "pcast", "rss":
 		return NormalizeURL(CompressParsedURL("http", parsed.Authority, parsed.Path, parsed.Query, parsed.Fragment))
-	}
-	if parsed.Scheme == "" && parsed.Authority == "" {
-		return NormalizeURL(CompressParsedURL("http", parsed.Path, "", parsed.Query, parsed.Fragment))
+	case "":
+		if parsed.Authority == "" {
+			return NormalizeURL(CompressParsedURL("http", parsed.Path, "", parsed.Query, parsed.Fragment))
+		}
 	}
 	return u
 }
@@ -586,50 +605,59 @@ func normalizePercentEncoding(s string, _ bool) string {
 	})
 }
 
-// removeDotSegments implements RFC 3986 section 5.2.4.
+// removeDotSegments implements RFC 3986 section 5.2.4 in O(n) linear time
+// using an index cursor and output segment stack.
 func removeDotSegments(in string) string {
-	var out strings.Builder
-	for len(in) > 0 {
+	if in == "" {
+		return ""
+	}
+	var segs []string
+	i := 0
+	n := len(in)
+	for i < n {
+		rem := in[i:]
 		switch {
-		case strings.HasPrefix(in, "../"):
-			in = in[3:]
-		case strings.HasPrefix(in, "./"):
-			in = in[2:]
-		case strings.HasPrefix(in, "/./"):
-			in = "/" + in[3:]
-		case in == "/.":
-			in = "/"
-		case strings.HasPrefix(in, "/../"):
-			in = "/" + in[4:]
-			s := out.String()
-			out.Reset()
-			if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
-				out.WriteString(s[:idx])
+		case strings.HasPrefix(rem, "../"):
+			i += 3
+		case strings.HasPrefix(rem, "./"):
+			i += 2
+		case strings.HasPrefix(rem, "/./"):
+			i += 2 // leaves leading '/' for next iteration
+		case rem == "/.":
+			segs = append(segs, "/")
+			i = n
+		case strings.HasPrefix(rem, "/../"):
+			i += 3 // leaves leading '/' for next iteration
+			if len(segs) > 0 {
+				segs = segs[:len(segs)-1]
 			}
-		case in == "/..":
-			in = "/"
-			s := out.String()
-			out.Reset()
-			if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
-				out.WriteString(s[:idx])
+		case rem == "/..":
+			if len(segs) > 0 {
+				segs = segs[:len(segs)-1]
 			}
-		case in == "." || in == "..":
-			in = ""
+			segs = append(segs, "/")
+			i = n
+		case rem == "." || rem == "..":
+			i = n
 		default:
-			start := 0
-			if in[0] == '/' {
-				start = 1
+			start := i
+			if in[i] == '/' {
+				i++
 			}
-			nextSlash := strings.IndexByte(in[start:], '/')
+			nextSlash := strings.IndexByte(in[i:], '/')
 			if nextSlash < 0 {
-				out.WriteString(in)
-				in = ""
+				segs = append(segs, in[start:])
+				i = n
 			} else {
-				segEnd := start + nextSlash
-				out.WriteString(in[:segEnd])
-				in = in[segEnd:]
+				i += nextSlash
+				segs = append(segs, in[start:i])
 			}
 		}
+	}
+	var out strings.Builder
+	out.Grow(len(in))
+	for _, s := range segs {
+		out.WriteString(s)
 	}
 	return out.String()
 }

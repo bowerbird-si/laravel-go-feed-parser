@@ -3,9 +3,7 @@ package laravelfeedparser
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"go.laravel.com/httpclient"
@@ -14,9 +12,10 @@ import (
 )
 
 // laravelHTTPClient adapts Laravel for Go's [httpclient] to [feedparser.HTTPClient]
-// while enforcing SSRF protection (via [feedparser.NewSafeTransport]), redirect
-// re-validation and hop limits, cross-origin credential scrubbing, timeouts, and
-// bounded compressed/uncompressed response reading.
+// while enforcing SSRF protection (via [feedparser.NewSafeTransport]), shared
+// redirect validation and cross-origin credential scrubbing (via
+// [feedparser.NewSafeCheckRedirect]), timeouts, and bounded
+// compressed/uncompressed response reading.
 type laravelHTTPClient struct {
 	opts      feedparser.FetchOptions
 	transport http.RoundTripper
@@ -42,32 +41,11 @@ func (c *laravelHTTPClient) Get(ctx context.Context, req feedparser.HTTPRequest)
 	defer cancel()
 
 	permanentURL := req.URL
-	recorded301 := false
-
-	checkRedirect := func(nextReq *http.Request, via []*http.Request) error {
-		if len(via) > c.opts.MaxRedirects {
-			return &feedparser.Error{
-				Kind:    feedparser.ErrRedirectLimit,
-				Op:      "fetch",
-				URL:     req.URL,
-				Message: fmt.Sprintf("stopped after %d redirects", c.opts.MaxRedirects),
-			}
-		}
-		if _, err := feedparser.ValidateFetchURL(nextReq.URL.String(), c.opts.AllowPrivateNetworks); err != nil {
-			return err
-		}
-		prev := via[len(via)-1]
-		if !recorded301 && nextReq.Response != nil && nextReq.Response.StatusCode == http.StatusMovedPermanently {
-			permanentURL = nextReq.URL.String()
-			recorded301 = true
-		}
-		if !sameOrigin(prev.URL, nextReq.URL) {
-			nextReq.Header.Del("Authorization")
-			nextReq.Header.Del("Proxy-Authorization")
-			nextReq.Header.Del("Cookie")
-		}
-		return nil
-	}
+	// Real dials validate post-DNS IPs and pin them inside NewSafeTransport.DialContext
+	// on every hop; checkDNS is false here so httpclienttest.Fake works without real DNS
+	// while URL/scheme/localhost/IP-literal/zoned-IPv6/userinfo/credential-scrubbing checks
+	// run on every redirect hop.
+	checkRedirect := feedparser.NewSafeCheckRedirect(c.opts, req.URL, &permanentURL, false)
 
 	// Note: do NOT call .ConnectTimeout(...) after .Transport(c.transport),
 	// because httpclient.Client.ConnectTimeout resets transport to the default
@@ -120,27 +98,4 @@ func (c *laravelHTTPClient) Get(ctx context.Context, req feedparser.HTTPRequest)
 		FinalURL:     finalURL,
 		PermanentURL: permanentURL,
 	}, nil
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		effectivePort(a) == effectivePort(b)
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
 }

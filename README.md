@@ -94,7 +94,8 @@ Every deliberate difference recorded in [`parity.toml`](parity.toml):
 - **Legacy media embed helpers (`enclosure.legacy_embed`)**: `Enclosure::embed()`, `Enclosure::native_embed()`, and `Misc::output_javascript()` are omitted because they generated deprecated Flash, Windows Media Player, and QuickTime HTML/JS embed markup. Render `<audio>` or `<video>` tags from the typed `Enclosure` accessors instead.
 - **Legacy direct cache drivers (`cache.legacy_drivers`)**: SimplePie's direct File, MySQL, Memcache, Memcached, and Redis cache drivers are replaced by the pluggable `Cache` interface (`MemoryCache` and SHA-256 atomic `FileCache` in core) plus `laravelfeedparser`, which stores entries in any configured `go.laravel.com/cache` store.
 - **PHP runtime-specific APIs (`misc.legacy_php_apis`)**: `Registry` class overrides, `force_fsockopen()`, `set_curl_options()`, `handle_content_type()`, `get_favicon()`, `set_image_handler()`, locale-dependent `get_local_date()`, and optional microformats2 (`mf2`) are replaced by idiomatic Go options, interfaces, and stdlib/framework primitives.
-- **Hardened security defaults**: remote fetching blocks private, loopback, and link-local IP addresses after DNS resolution (with pinned IP dialing) and on every redirect, disables implicit environment proxies, and caps redirects and gzip/deflate expansion; XML parsing rejects `<!ENTITY` declarations and enforces document, depth, element, attribute, and item bounds; the HTML sanitiser additionally strips all `on*` event attributes, `iframe[srcdoc]`, and `javascript:`/`vbscript:`/`data:` URLs by default.
+- **Hardened security defaults**: remote fetching accepts only credential-free `http://`/`https://` URLs (local `file://` feeds are rejected with `ErrBlockedURL`; parse local bytes via `feedparser.Parse`), blocks private, loopback, link-local, and scoped IPv6 addresses after DNS resolution (with pinned IP dialing) and on every redirect, disables implicit environment proxies, permanently strips credentials after any cross-origin redirect, and caps redirects and gzip/deflate expansion; XML parsing rejects `<!ENTITY` declarations and duplicate attributes and enforces pre-flight start-tag, document, depth, element, attribute, enclosure, and item bounds; the HTML sanitiser applies a positive passive-HTML element allowlist by default (dropping `<svg>`, `<math>`, `<template>`, `<link>`, `<plaintext>`, comments, `on*` event attributes, `iframe[srcdoc]`, and `javascript:`/`vbscript:`/`data:`/`file:` URLs).
+- **No `set_stupidly_fast()` shortcut**: configure `WithOrderByDate(false)` and a custom `Sanitizer` explicitly when parsing trusted feeds without sanitisation.
 
 ## Installation and configuration
 
@@ -111,7 +112,7 @@ See the [guide](docs/index.md), [configuration reference](docs/configuration.md)
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-30 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+45 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -130,7 +131,7 @@ sure, open an issue first.
 
 ## Credits
 
-Based on [simplepie/simplepie](https://github.com/simplepie/simplepie). Its copyright and BSD-3-Clause licence notice are in [NOTICE](NOTICE) and [LICENSES/BSD-3-Clause.txt](LICENSES/BSD-3-Clause.txt).
+Based on [simplepie/simplepie](https://github.com/simplepie/simplepie) 1.9.0 (`BSD-3-Clause`). Translated source portions remain subject to the BSD-3-Clause terms in [LICENSES/BSD-3-Clause.txt](LICENSES/BSD-3-Clause.txt) and the upstream copyright notices in [NOTICE](NOTICE).
 
 ## Status and licence
 

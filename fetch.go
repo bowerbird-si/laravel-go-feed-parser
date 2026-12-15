@@ -1,4 +1,5 @@
 // Ported from simplepie/simplepie 1.9.0 (BSD-3-Clause).
+// SPDX-FileCopyrightText: 2004-2023 Ryan Parman, Sam Sneddon, Ryan McCue
 
 package feedparser
 
@@ -132,10 +133,12 @@ var blockedPrefixes = []netip.Prefix{
 }
 
 // IsBlockedIP reports whether ip belongs to a loopback, private, link-local,
-// CGNAT, multicast, unspecified, transition, or reserved address range.
-// IPv4-mapped IPv6 addresses (such as ::ffff:127.0.0.1) are unmapped first.
+// CGNAT, multicast, unspecified, transition, scoped (zoned), or reserved
+// address range. Scoped IPv6 addresses (with a non-empty zone) are always
+// blocked under public-only policy; IPv4-mapped IPv6 addresses (such as
+// ::ffff:127.0.0.1) are unmapped before classification.
 func IsBlockedIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
 	ip = ip.Unmap()
@@ -157,11 +160,15 @@ func IsBlockedIP(ip netip.Addr) bool {
 }
 
 // ValidateFetchURL validates that rawURL uses http or https, has a valid host,
-// contains no control characters, and (when allowPrivate is false) does not
-// directly target a blocked IP literal or localhost.
+// contains no control characters or URL credentials (userinfo), fits within
+// the URL length cap, and (when allowPrivate is false) does not directly target
+// a blocked or zoned IP literal or localhost.
 func ValidateFetchURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	if rawURL == "" {
 		return nil, &Error{Kind: ErrBlockedURL, Op: "validate-url", Message: "empty URL"}
+	}
+	if len(rawURL) > maxAbsolutizedURLLength {
+		return nil, &Error{Kind: ErrBlockedURL, Op: "validate-url", Message: "URL exceeds maximum allowed length"}
 	}
 	for i := 0; i < len(rawURL); i++ {
 		if rawURL[i] < 0x20 || rawURL[i] == 0x7f {
@@ -170,7 +177,15 @@ func ValidateFetchURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, &Error{Kind: ErrBlockedURL, Op: "validate-url", URL: rawURL, Message: "malformed URL", Err: err}
+		return nil, &Error{Kind: ErrBlockedURL, Op: "validate-url", URL: RemoveURLCredentials(rawURL), Message: "malformed URL", Err: err}
+	}
+	if u.User != nil {
+		return nil, &Error{
+			Kind:    ErrBlockedURL,
+			Op:      "validate-url",
+			URL:     RemoveURLCredentials(rawURL),
+			Message: "URLs containing credentials (userinfo) are rejected",
+		}
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
@@ -186,6 +201,14 @@ func ValidateFetchURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 		return nil, &Error{Kind: ErrBlockedURL, Op: "validate-url", URL: rawURL, Message: "URL is missing a host"}
 	}
 	if !allowPrivate {
+		if strings.ContainsRune(host, '%') {
+			return nil, &Error{
+				Kind:    ErrBlockedURL,
+				Op:      "validate-url",
+				URL:     rawURL,
+				Message: fmt.Sprintf("scoped IPv6 host %q is blocked by private-network policy", host),
+			}
+		}
 		lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
 		if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
 			return nil, &Error{
@@ -343,6 +366,55 @@ func NewSafeHTTPClientWithTransport(opts FetchOptions, transport http.RoundTripp
 	}
 }
 
+// NewSafeCheckRedirect returns an [http.Client.CheckRedirect] policy shared by
+// [SafeHTTPClient] and framework adapters. It caps redirects, re-validates
+// every redirect target (and resolves DNS when checkDNS is true), records the
+// first 301 permanent redirect URL into permanentURL, and permanently strips
+// Authorization, Proxy-Authorization, and Cookie headers on every remaining hop
+// once any redirect crosses an origin boundary.
+func NewSafeCheckRedirect(opts FetchOptions, initialURL string, permanentURL *string, checkDNS bool) func(*http.Request, []*http.Request) error {
+	opts = opts.withDefaults()
+	recorded301 := false
+	crossedOrigin := false
+
+	return func(nextReq *http.Request, via []*http.Request) error {
+		if len(via) > opts.MaxRedirects {
+			return &Error{
+				Kind:    ErrRedirectLimit,
+				Op:      "fetch",
+				URL:     initialURL,
+				Message: fmt.Sprintf("stopped after %d redirects", opts.MaxRedirects),
+			}
+		}
+		if _, err := ValidateFetchURL(nextReq.URL.String(), opts.AllowPrivateNetworks); err != nil {
+			return err
+		}
+		if checkDNS && !opts.AllowPrivateNetworks {
+			if _, err := ResolveAndCheckHost(nextReq.Context(), opts.Resolver, nextReq.URL.Hostname(), false); err != nil {
+				return err
+			}
+		}
+		prev := via[len(via)-1]
+		initial := via[0]
+		if !recorded301 && permanentURL != nil && nextReq.Response != nil && nextReq.Response.StatusCode == http.StatusMovedPermanently {
+			*permanentURL = nextReq.URL.String()
+			recorded301 = true
+		}
+		// Once any hop crosses an origin boundary (scheme, host, or port), strip
+		// sensitive headers on this hop and EVERY subsequent hop so Go's
+		// initial-request header copying can never restore them later in the chain.
+		if !crossedOrigin && (!sameOrigin(initial.URL, nextReq.URL) || !sameOrigin(prev.URL, nextReq.URL)) {
+			crossedOrigin = true
+		}
+		if crossedOrigin {
+			nextReq.Header.Del("Authorization")
+			nextReq.Header.Del("Proxy-Authorization")
+			nextReq.Header.Del("Cookie")
+		}
+		return nil
+	}
+}
+
 // Get executes an HTTP GET request with full SSRF, redirect, timeout, and body
 // size protections.
 func (c *SafeHTTPClient) Get(ctx context.Context, req HTTPRequest) (*HTTPResponse, error) {
@@ -354,43 +426,10 @@ func (c *SafeHTTPClient) Get(ctx context.Context, req HTTPRequest) (*HTTPRespons
 	defer cancel()
 
 	permanentURL := req.URL
-	recorded301 := false
 
 	httpClient := &http.Client{
-		Transport: c.transport,
-		CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
-			if len(via) > c.opts.MaxRedirects {
-				return &Error{
-					Kind:    ErrRedirectLimit,
-					Op:      "fetch",
-					URL:     req.URL,
-					Message: fmt.Sprintf("stopped after %d redirects", c.opts.MaxRedirects),
-				}
-			}
-			// Re-validate redirect target scheme, host, and resolved IP.
-			if _, err := ValidateFetchURL(nextReq.URL.String(), c.opts.AllowPrivateNetworks); err != nil {
-				return err
-			}
-			if !c.opts.AllowPrivateNetworks {
-				if _, err := ResolveAndCheckHost(nextReq.Context(), c.opts.Resolver, nextReq.URL.Hostname(), false); err != nil {
-					return err
-				}
-			}
-			prev := via[len(via)-1]
-			// Record first 301 permanent redirect URL (matching SimplePie subscribe_url(true)).
-			// Go's net/http attaches the triggering redirect response to nextReq.Response.
-			if !recorded301 && nextReq.Response != nil && nextReq.Response.StatusCode == http.StatusMovedPermanently {
-				permanentURL = nextReq.URL.String()
-				recorded301 = true
-			}
-			// Strip sensitive headers when crossing origins.
-			if !sameOrigin(prev.URL, nextReq.URL) {
-				nextReq.Header.Del("Authorization")
-				nextReq.Header.Del("Proxy-Authorization")
-				nextReq.Header.Del("Cookie")
-			}
-			return nil
-		},
+		Transport:     c.transport,
+		CheckRedirect: NewSafeCheckRedirect(c.opts, req.URL, &permanentURL, true),
 	}
 
 	hreq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, req.URL, nil)
