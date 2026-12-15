@@ -7,7 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
 ### Added
+
 - Framework-free core package (`feedparser`, Go 1.27+, stdlib + `golang.org/x/net` + `golang.org/x/text`) ported from `simplepie/simplepie` 1.9.0 (`MIT AND BSD-3-Clause`):
   - RSS 0.90, 0.91 (Netscape and Userland), 0.92–0.94, 1.0 (RDF), 2.0 and Atom 0.3 / 1.0 parsing with Dublin Core, `content:encoded`, iTunes, Media RSS, GeoRSS/W3C Geo, `xml:base`, and `xml:lang`.
   - Character-set detection (BOM, XML declaration, HTTP `Content-Type`, RFC 3023) and legacy charset transcoding via `golang.org/x/text`.
