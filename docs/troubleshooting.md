@@ -21,6 +21,14 @@ Diagnose and resolve common failures when fetching, discovering, parsing, saniti
 
 **Fix:** Pass `feedparser.WithForceFeed(true)` (or `FEED_PARSER_FORCE_FEED=true`) when fetching known feed endpoints that send incorrect `Content-Type` headers.
 
+## `ErrInvalidXML` mentioning a namespace prefix
+
+**Symptom:** `Parse` returns `ErrInvalidXML` with `an element or an attribute uses a namespace prefix that is not declared`, `a namespace prefix is declared with an empty namespace name`, or `a namespace declaration binds a prefix or a namespace name that XML reserves`.
+
+**Cause:** The feed uses a prefix that no `xmlns` declaration binds, declares a prefix with an empty namespace name, or binds `xml` or `xmlns` to another namespace. SimplePie's parser refuses these feeds too. `Parse` also refuses a closing tag that differs from its opening tag, and more than 256 namespace declarations in scope at once (`ErrLimitExceeded`; the bound `MaxXMLNamespaceDeclarations` is fixed and not a field of `Limits`).
+
+**Fix:** Declare every prefix the feed uses, and declare namespaces on the outer elements instead of again on each element inside. A namespace name may be written with character references: `http://www.w3.org/2005&#47;Atom` is the namespace of Atom.
+
 ## `ErrInvalidXML` mentioning `DOCTYPE` or entity declarations
 
 **Symptom:** `Parse` returns `ErrInvalidXML` with `DOCTYPE internal entity declarations are forbidden`.

@@ -7,6 +7,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Requires `go.laravel.com` v0.5.0 (was v0.4.0).
+
+### Changed
+
+- **Breaking:** requires `go.laravel.com` v0.5.0 (was v0.4.0).
+- Upgrades the package kit to kit-v0.3.31.
+- XML: at most 256 namespace declarations (`MaxXMLNamespaceDeclarations`, a fixed bound) may be in scope at one time. A feed with more is refused with `ErrLimitExceeded`; before, any number was read.
+- XML: the decoded-bytes budget counts the name of the namespace of every element outside XHTML content and of every attribute with a prefix, next to their names and values. A feed that passed the budget before may now exceed it. See [Configuration](configuration.md).
+- XML: a closing tag must repeat the name of its opening tag as it is written. `</b:x>` does not close `<a:x>`; before, it did.
+- XML: namespace names are resolved once per declaration.
+
+### Added
+
+- A Discord community badge, a "Questions and help" contact in the issue chooser and `SUPPORT.md`.
+
+### Fixed
+
+- XML: an element or an attribute whose namespace prefix is not declared, a prefix declared with an empty namespace name, and a declaration that XML forbids (such as `xml` bound to another namespace) are refused with `ErrInvalidXML`. SimplePie's parser refuses them; the port read the feed and treated those elements as being in no namespace.
+
+### Migration from 0.2
+
+Before, your application's `go.mod` listed:
+
+```go
+require (
+    github.com/bowerbird-si/laravel-go-feed-parser v0.2.0
+    go.laravel.com v0.4.0
+)
+```
+
+Update both dependencies:
+
+```sh
+go get go.laravel.com@v0.5.0 github.com/bowerbird-si/laravel-go-feed-parser@v0.3.0
+go mod tidy
+```
+
+After, your `go.mod` should list:
+
+```go
+require (
+    github.com/bowerbird-si/laravel-go-feed-parser v0.3.0
+    go.laravel.com v0.5.0
+)
+```
+
+No package API changes are needed.
+
 ## [0.2.0] - 2026-12-17
 
 Requires `go.laravel.com` v0.4.0 (was v0.3.0).

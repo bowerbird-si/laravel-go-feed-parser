@@ -18,6 +18,12 @@ Read RSS 0.9x, 1.0, and 2.0 plus Atom 0.3 and 1.0 feeds with Dublin Core, conten
 
 Documents whose root element is not RSS, RDF, or Atom return `ErrNotAFeed`. Malformed XML returns `ErrInvalidXML`.
 
+## Namespaces
+
+Every element and attribute with a prefix needs that prefix declared (`xmlns:p="..."`) on its own element or on one around it. A prefix that is not declared, a prefix declared with an empty namespace name, a declaration that XML forbids (such as `xml` bound to another namespace), and a closing tag that differs from its opening tag return `ErrInvalidXML`, as SimplePie's parser refuses them. A namespace name may be written with character references: `http://www.w3.org/2005&#47;Atom` is the namespace of Atom.
+
+A namespace name is resolved once, at its declaration. At most 256 namespace declarations may be in scope at one time (`MaxXMLNamespaceDeclarations`, a fixed bound that is not a field of `Limits`); a feed with more is refused with `ErrLimitExceeded`. Declare namespaces on the outer elements instead of again on each element inside.
+
 ## Feed and item accessors
 
 Accessors follow SimplePie's namespace fallback order:

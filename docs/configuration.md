@@ -54,6 +54,8 @@ Pass functional options to `feedparser.New(...)`, `feedparser.Parse(...)`, `feed
 | `MaxCacheEnvelopeBytes` | `24 MiB` | Oversized cached payloads before JSON decoding |
 | `MaxEncodingAttempts` | `8` | Repeated transcoding passes |
 
+One bound is not a field of `Limits`: `MaxXMLNamespaceDeclarations` (`256`) is the most namespace declarations that may be in scope at one time while a feed is read. A feed with more is refused with `ErrLimitExceeded`. The declarations of an element count towards `MaxAttributesPerElement`. The decoded-bytes budget, twice `MaxDocumentBytes`, counts the name of the namespace of every element outside XHTML content and of every attribute with a prefix, next to their names and values.
+
 ## Laravel for Go environment variables (`laravelfeedparser`)
 
 `laravelfeedparser.New(...)` loads `FEED_PARSER_*` variables before running Go configure callbacks. Malformed values fail application startup closed.
