@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 Requires `go.laravel.com` v0.5.0 (was v0.4.0).
 
 ### Changed
@@ -14,7 +16,7 @@ Requires `go.laravel.com` v0.5.0 (was v0.4.0).
 - **Breaking:** requires `go.laravel.com` v0.5.0 (was v0.4.0).
 - Upgrades the package kit to kit-v0.3.31.
 - XML: at most 256 namespace declarations (`MaxXMLNamespaceDeclarations`, a fixed bound) may be in scope at one time. A feed with more is refused with `ErrLimitExceeded`; before, any number was read.
-- XML: the decoded-bytes budget counts the name of the namespace of every element outside XHTML content and of every attribute with a prefix, next to their names and values. A feed that passed the budget before may now exceed it. See [Configuration](configuration.md).
+- XML: the decoded-bytes budget counts the name of the namespace of every element outside XHTML content and of every attribute with a prefix, next to their names and values. A feed that passed the budget before may now exceed it. See [Configuration](docs/configuration.md).
 - XML: a closing tag must repeat the name of its opening tag as it is written. `</b:x>` does not close `<a:x>`; before, it did.
 - XML: namespace names are resolved once per declaration.
 
