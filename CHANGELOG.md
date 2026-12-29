@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-29
+
 ### Changed
 
 - XML feed parsing now refuses malformed colon-delimited element, attribute, and `xmlns` names (such as `<:entry>`, `<entry:>`, or `<p:a:entry>`) with `ErrInvalidXML`, matching SimplePie 1.9.0; feeds that were previously read are now refused.
