@@ -108,6 +108,9 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 	}
 
 	stack := []frame{{elem: root}}
+	// The namespaces of the document, and the names as they are written of the open elements.
+	namespaces := newXMLNamespaces()
+	var openNames []xml.Name
 	xhtmlDepth := -1
 	totalElements := 0
 	itemCount := 0
@@ -118,8 +121,12 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 	}
 	var xhtmlBuf strings.Builder
 
+	// The decoder only splits the document into tokens: the port keeps the namespace declarations
+	// itself, and matches every closing tag with its opening tag. encoding/xml leaves a prefix that
+	// is not declared in place of the namespace and accepts declarations XML forbids, where PHP's
+	// parser refuses the feed.
 	for {
-		tok, err := dec.Token()
+		tok, err := dec.RawToken()
 		if err == io.EOF {
 			break
 		}
@@ -171,15 +178,25 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 				}
 			}
 
-			ns := normalizeNamespace(t.Name.Space)
 			local := t.Name.Local
 
-			// Skip xmlns declarations (Go's encoding/xml emits them as Attr with Space=="xmlns" or Local=="xmlns"),
-			// while rejecting duplicate xmlns declarations and duplicate expanded attribute names.
+			// The declarations of the element are in scope over its whole start tag: for its name
+			// and for every attribute, whatever their order.
+			if err := namespaces.startElement(t); err != nil {
+				return nil, err
+			}
+			elementNS, err := namespaces.namespaceOf(t.Name.Space)
+			if err != nil {
+				return nil, err
+			}
+			ns := normalizeNamespace(namespaces.name(elementNS))
+
+			// Skip xmlns declarations, while rejecting duplicate xmlns declarations and duplicate
+			// expanded attribute names.
 			attribs := make(map[string]map[string]string)
 			seenXmlns := make(map[string]struct{})
 			for _, a := range t.Attr {
-				if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
+				if isNamespaceDeclaration(a.Name) {
 					xmlnsKey := a.Name.Space + ":" + a.Name.Local
 					if _, dup := seenXmlns[xmlnsKey]; dup {
 						return nil, &Error{
@@ -191,7 +208,25 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 					seenXmlns[xmlnsKey] = struct{}{}
 					continue
 				}
-				ans := normalizeAttrNamespace(a.Name.Space)
+				// An attribute with a prefix is in that namespace; one without is in none.
+				ans := ""
+				if a.Name.Space != "" {
+					attrNS, err := namespaces.namespaceOf(a.Name.Space)
+					if err != nil {
+						return nil, err
+					}
+					ans = normalizeAttrNamespace(namespaces.name(attrNS))
+				}
+				// The name of the namespace counts towards the budget for every attribute in it,
+				// before the name is used as a map key.
+				decodedBytes += len(ans) + len(a.Name.Local) + len(a.Value)
+				if decodedBytes > maxDecodedBytes {
+					return nil, &Error{
+						Kind:    ErrLimitExceeded,
+						Op:      "parse",
+						Message: fmt.Sprintf("decoded XML content exceeds budget of %d bytes", maxDecodedBytes),
+					}
+				}
 				if attribs[ans] == nil {
 					attribs[ans] = make(map[string]string)
 				}
@@ -200,14 +235,6 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 						Kind:    ErrInvalidXML,
 						Op:      "parse",
 						Message: fmt.Sprintf("duplicate attribute %q on element <%s>", a.Name.Local, local),
-					}
-				}
-				decodedBytes += len(a.Name.Local) + len(a.Value)
-				if decodedBytes > maxDecodedBytes {
-					return nil, &Error{
-						Kind:    ErrLimitExceeded,
-						Op:      "parse",
-						Message: fmt.Sprintf("decoded XML content exceeds budget of %d bytes", maxDecodedBytes),
 					}
 				}
 				attribs[ans][a.Name.Local] = a.Value
@@ -269,7 +296,20 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 					xmlBaseExplicit: xmlBaseExplicit,
 					xmlLang:         xmlLang,
 				})
+				openNames = append(openNames, t.Name)
+				namespaces.elementOpened()
 				continue
+			}
+
+			// The names of the element count towards the budget before its namespace is used as a
+			// map key, once for the element.
+			decodedBytes += len(ns) + len(local)
+			if decodedBytes > maxDecodedBytes {
+				return nil, &Error{
+					Kind:    ErrLimitExceeded,
+					Op:      "parse",
+					Message: fmt.Sprintf("decoded XML content exceeds budget of %d bytes", maxDecodedBytes),
+				}
 			}
 
 			// Enforce MaxItems when entering feed entries/items.
@@ -306,6 +346,8 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 				xmlBaseExplicit: xmlBaseExplicit,
 				xmlLang:         xmlLang,
 			})
+			openNames = append(openNames, t.Name)
+			namespaces.elementOpened()
 
 			if startsXHTMLConstruct(ns, local, attribs) {
 				xhtmlDepth = 0
@@ -348,6 +390,16 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			}
 
 		case xml.EndElement:
+			// A closing tag repeats the name of its opening tag as it is written.
+			if len(openNames) == 0 {
+				return nil, invalidXML(fmt.Sprintf(xmlUnexpectedEnd, writtenName(t.Name)))
+			}
+			open := len(openNames) - 1
+			if openNames[open].Space != t.Name.Space || openNames[open].Local != t.Name.Local {
+				return nil, invalidXML(fmt.Sprintf(xmlClosedBy, writtenName(openNames[open]), writtenName(t.Name)))
+			}
+			openNames = openNames[:open]
+			namespaces.elementClosed()
 			if len(stack) <= 1 {
 				continue
 			}
@@ -386,6 +438,9 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			}
 			stack = stack[:len(stack)-1]
 		}
+	}
+	if len(openNames) > 0 {
+		return nil, invalidXML(xmlUnclosed)
 	}
 
 	return root, nil
