@@ -1,7 +1,7 @@
 # laravel-go-feed-parser
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-feed-parser/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-feed-parser/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![Go reference](https://img.shields.io/badge/pkg.go.dev-reference-blue?style=flat&logo=go)](https://pkg.go.dev/github.com/bowerbird-si/laravel-go-feed-parser) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://oss.bowerbird.si/go-feed-parser/) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2094%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT AND BSD-3-Clause](https://img.shields.io/badge/licence-MIT%20AND%20BSD--3--Clause-blue?style=flat)](#status-and-licence)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-feed-parser/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-feed-parser/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![Go reference](https://img.shields.io/badge/pkg.go.dev-reference-blue?style=flat&logo=go)](https://pkg.go.dev/github.com/bowerbird-si/laravel-go-feed-parser) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://oss.bowerbird.si/go-feed-parser/) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2094%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT AND BSD-3-Clause](https://img.shields.io/badge/licence-MIT%20AND%20BSD--3--Clause-blue?style=flat)](#status-and-licence) [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat&logo=discord)](https://bowerbird.si/community)
 <!-- /kit:badges -->
 
 Go port of [`simplepie/simplepie`](https://github.com/simplepie/simplepie): fault-tolerant RSS and Atom feed parser, HTML sanitiser, feed autodiscovery, and SSRF-safe fetcher for Go and Laravel for Go.
@@ -112,7 +112,7 @@ See the [guide](docs/index.md), [configuration reference](docs/configuration.md)
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-49 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+57 tests · 94 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -140,7 +140,7 @@ Maintenance status: active.
 Original Go code in this repository is licensed under the [MIT licence](LICENSE); translated code ported from [`simplepie/simplepie`](https://github.com/simplepie/simplepie) 1.9.0 remains subject to the BSD-3-Clause terms in [LICENSES/BSD-3-Clause.txt](LICENSES/BSD-3-Clause.txt) and [NOTICE](NOTICE).
 
 <!-- kit:licence -->
-Licence: `MIT AND BSD-3-Clause`. The [MIT licence](LICENSE) covers the code. See [NOTICE](NOTICE) and [LICENSES/](LICENSES/) for bundled data.
+Licence: `MIT AND BSD-3-Clause`. See the [MIT licence](LICENSE). See [NOTICE](NOTICE) and [LICENSES/](LICENSES/) for third-party licences.
 <!-- /kit:licence -->
 
 Community package, not affiliated with Laravel.
