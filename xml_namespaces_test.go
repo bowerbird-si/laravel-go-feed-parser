@@ -333,3 +333,32 @@ func TestReadingTimeWithNamespacesOfLongNames(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedColonNamesAreRefused(t *testing.T) {
+	for _, raw := range []string{
+		fmt.Sprintf(`<feed xmlns="%s"><title>T</title><:entry><title>E1</title></:entry></feed>`, atomNs),
+		fmt.Sprintf(`<feed xmlns="%s"><title>T</title><entry:><title>E1</title></entry:></feed>`, atomNs),
+		fmt.Sprintf(`<feed xmlns="%s" xmlns:p="%s"><title>T</title><p:a:entry><title>E1</title></p:a:entry></feed>`, atomNs, atomNs),
+		fmt.Sprintf(`<feed xmlns="%s"><title>T</title><entry :a="1"><title>E1</title></entry></feed>`, atomNs),
+		fmt.Sprintf(`<feed xmlns="%s"><title>T</title><entry a:="1"><title>E1</title></entry></feed>`, atomNs),
+		fmt.Sprintf(`<feed xmlns="%s" xmlns:p="urn:u"><title>T</title><entry p:a:b="1"><title>E1</title></entry></feed>`, atomNs),
+		fmt.Sprintf(`<feed xmlns="%s" xmlns:="urn:u"><title>T</title></feed>`, atomNs),
+	} {
+		_, err := feedparser.Parse([]byte(raw))
+		if err == nil {
+			t.Errorf("expected ErrInvalidXML for %s, got nil", raw)
+			continue
+		}
+		if !errors.Is(err, feedparser.ErrInvalidXML) {
+			t.Errorf("expected ErrInvalidXML for %s, got %v", raw, err)
+		}
+	}
+	// Duplicate namespaced attributes across two prefixes remain refused with ErrInvalidXML.
+	dup := fmt.Sprintf(
+		`<feed xmlns="%s"><title>T</title><entry xmlns:p="urn:u" xmlns:q="urn:u" p:a="1" q:a="2"><title>E1</title></entry></feed>`,
+		atomNs,
+	)
+	if _, err := feedparser.Parse([]byte(dup)); !errors.Is(err, feedparser.ErrInvalidXML) {
+		t.Errorf("expected ErrInvalidXML for duplicate namespaced attributes, got %v", err)
+	}
+}

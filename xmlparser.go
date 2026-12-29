@@ -178,6 +178,15 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 				}
 			}
 
+			if err := validateXMLName(t.Name); err != nil {
+				return nil, err
+			}
+			for _, a := range t.Attr {
+				if err := validateXMLName(a.Name); err != nil {
+					return nil, err
+				}
+			}
+
 			local := t.Name.Local
 
 			// The declarations of the element are in scope over its whole start tag: for its name
@@ -390,6 +399,9 @@ func parseXML(utf8Data []byte, limits Limits) (*Element, error) {
 			}
 
 		case xml.EndElement:
+			if err := validateXMLName(t.Name); err != nil {
+				return nil, err
+			}
 			// A closing tag repeats the name of its opening tag as it is written.
 			if len(openNames) == 0 {
 				return nil, invalidXML(fmt.Sprintf(xmlUnexpectedEnd, writtenName(t.Name)))

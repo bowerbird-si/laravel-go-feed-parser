@@ -6,6 +6,7 @@ package feedparser
 import (
 	"encoding/xml"
 	"fmt"
+	"strings"
 )
 
 // MaxXMLNamespaceDeclarations is the most namespace declarations that may be in scope at one time
@@ -29,6 +30,7 @@ const (
 	xmlUndeclaredPrefix = "an element or an attribute uses a namespace prefix that is not declared"
 	xmlReservedPrefix   = "a namespace declaration binds a prefix or a namespace name that XML reserves"
 	xmlEmptyNamespace   = "a namespace prefix is declared with an empty namespace name"
+	xmlInvalidQName     = "an element or an attribute has an invalid qualified name"
 	xmlClosedBy         = "element <%s> closed by </%s>"
 	xmlUnexpectedEnd    = "unexpected end element </%s>"
 	xmlUnclosed         = "unexpected end of input inside an element"
@@ -70,6 +72,14 @@ func isNamespaceDeclaration(name xml.Name) bool {
 
 func invalidXML(message string) error {
 	return &Error{Kind: ErrInvalidXML, Op: "parse", Message: message}
+}
+
+// validateXMLName rejects malformed qualified names (leading, trailing, or multiple colons).
+func validateXMLName(name xml.Name) error {
+	if name.Local == "" || strings.ContainsRune(name.Local, ':') || strings.ContainsRune(name.Space, ':') {
+		return invalidXML(xmlInvalidQName)
+	}
+	return nil
 }
 
 // writtenName gives an element's name as the document writes it, prefix included.
