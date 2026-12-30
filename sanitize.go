@@ -359,6 +359,67 @@ func isOptionalSiblingCloseTag(tag string) bool {
 	return false
 }
 
+// prepareFragment compensates for tokens lost during HTML5 tree construction.
+// Keep raw-text contents and attributes untouched. The result still goes
+// through the normal fragment parser and all sanitizer rules.
+func prepareFragment(input string, keepComments bool) string {
+	z := html.NewTokenizer(strings.NewReader(input))
+	var b strings.Builder
+	start, offset := 0, 0
+	var caption, pre bool
+	for {
+		kind := z.Next()
+		if kind == html.ErrorToken {
+			break
+		}
+		raw := z.Raw()
+		end := offset + len(raw)
+		switch kind {
+		case html.CommentToken:
+			if keepComments && bytes.HasPrefix(raw, []byte("<!--")) && bytes.IndexByte(raw, '&') >= 0 {
+				b.WriteString(input[start:offset])
+				b.WriteString(strings.ReplaceAll(input[offset:end], "&", "&amp;"))
+				start = end
+			}
+			pre = false
+		case html.StartTagToken, html.SelfClosingTagToken, html.EndTagToken:
+			name, _ := z.TagName()
+			open := kind != html.EndTagToken
+			switch string(name) {
+			case "pre", "listing":
+				pre = open
+			case "caption":
+				caption = open
+			case "td", "th", "tr", "tbody", "thead", "tfoot", "table", "colgroup", "col":
+				if caption && open && string(name) == "th" {
+					b.WriteString(input[start:offset])
+					b.WriteString("</caption>")
+					start = offset
+				}
+				caption = false
+				if string(name) == "table" {
+					pre = false
+				}
+			default:
+				pre = false
+			}
+		default:
+			if pre && kind == html.TextToken && (raw[0] == '\n' || raw[0] == '\r') {
+				b.WriteString(input[start:offset])
+				b.WriteByte('\n')
+				start = offset
+			}
+			pre = false
+		}
+		offset = end
+	}
+	if b.Len() == 0 {
+		return input
+	}
+	b.WriteString(input[start:])
+	return b.String()
+}
+
 func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base string, limits Limits) string {
 	cleaned := reStripHTMLDoc.ReplaceAllString(raw, "")
 	isXHTML := constructType&ConstructXHTML != 0 && constructType&ConstructHTML == 0
@@ -378,7 +439,7 @@ func (s *Sanitizer) sanitizeHTML(raw string, constructType ConstructType, base s
 		DataAtom: atom.Body,
 		Data:     "body",
 	}
-	nodes, err := html.ParseFragment(strings.NewReader(wrapped), bodyCtx)
+	nodes, err := html.ParseFragment(strings.NewReader(prepareFragment(wrapped, !s.StripComments)), bodyCtx)
 	if err != nil {
 		return escapeCompat(raw)
 	}

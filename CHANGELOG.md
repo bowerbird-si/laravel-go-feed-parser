@@ -7,6 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Retained HTML comments keep their original character references. Preformatted text keeps its leading newline and a table header after a caption keeps its cell.
+
+### Migration from 0.4
+
+Update saved HTML snapshots. For example, `<pre>` followed by a newline and `x</pre>` used to produce `<pre>x</pre>`. The output now includes the newline before x. The default still strips comments.
+
 ## [0.4.1] - 2026-12-29
 
 ### Changed

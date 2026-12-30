@@ -980,3 +980,21 @@ func assertOptFloat(t *testing.T, label string, got, want *float64) {
 		t.Errorf("%s: got %v, want %v", label, *got, *want)
 	}
 }
+
+func TestSanitizeFragmentTokens(t *testing.T) {
+	s := feedparser.NewSanitizer()
+	s.StripComments = false
+	for _, tc := range []struct{ input, want string }{
+		{"<p><!-- a &amp; b &#65; --></p>", "<p><!-- a &amp; b &#65; --></p>"},
+		{"<pre>\nx</pre>", "<pre>\nx</pre>"},
+		{"<pre><td>\n<b>y</b></td>z", "<pre>\n<b>y</b>z</pre>"},
+		{"<table><caption>c<th>x</th></table>", "<table><caption>c</caption><tbody><tr><th>x</th></tr></tbody></table>"},
+		{"<table><tr><td>x</th>z</table>", "<table><tbody><tr><td>xz</td></tr></tbody></table>"},
+		{"<noscript> x</noscript>y", "y"},
+		{"<svg><![CDATA[ &amp; <b> ]]></svg>", ""},
+	} {
+		if got := s.Sanitize(tc.input, feedparser.ConstructHTML, ""); got != tc.want {
+			t.Errorf("%q => %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}

@@ -44,3 +44,9 @@ Feed caching reduces bandwidth and prevents repeated autodiscovery probes:
 - **Laravel for Go adapter**: caching is enabled by default using `go.laravel.com/cache` (default store, or a named store via `FEED_PARSER_CACHE_STORE`).
 
 When a cached feed expires, the parser sends `If-None-Match` (from cached `ETag`) and `If-Modified-Since` (from cached `Last-Modified`). A `304 Not Modified` refreshes the cache TTL and returns the cached feed without re-downloading the body. Enable `WithForceCacheFallback(true)` (or `FEED_PARSER_FORCE_CACHE_FALLBACK=true`) to serve stale cached data if an upstream refresh fails.
+
+## HTML fragment output
+
+With `StripComments = false`, character references in retained comments keep their original spelling. A leading newline in preformatted text survives even after a misplaced table tag.
+
+Go builds an HTML5 tree. A header cell after an unclosed caption begins a table row and can introduce an implicit `tbody`. SimplePie 1.9.0 with libxml can leave that cell inside the caption. The Go allowlist continues to discard SVG and `noscript` subtrees, including their text.
