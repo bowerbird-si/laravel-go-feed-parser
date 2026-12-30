@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Changed
 
 - **Breaking:** Retained HTML comments keep their original character references. Preformatted text keeps its leading newline and a table header after a caption keeps its cell.
